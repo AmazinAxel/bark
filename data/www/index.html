@@ -7,65 +7,26 @@
   <title>Permablot</title>
   <link rel="icon" href="https://amazinaxel.com/favicon.ico">
 
-  <!-- Shared styling from amazinaxel.com, same sheets and load order as the
-       site's +layout.svelte, so the plotter UI restyles along with the site. -->
+  <!-- Shared styling from amazinaxel.com (cabin.css), so the plotter UI restyles along with the site. -->
   <link rel="preconnect" href="https://amazinaxel.com" crossorigin>
   <link rel="preload" as="font" type="font/woff2" crossorigin href="https://amazinaxel.com/fonts/sora.woff2">
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="https://amazinaxel.com/fonts/hammersmith-one.woff2">
-  <link rel="stylesheet" href="https://amazinaxel.com/css/vars.css">
-  <link rel="stylesheet" href="https://amazinaxel.com/css/layout.css">
-  <link rel="stylesheet" href="https://amazinaxel.com/css/typography.css">
-  <link rel="stylesheet" href="https://amazinaxel.com/css/reset.css">
-  <link rel="stylesheet" href="https://amazinaxel.com/css/other.css">
-
+  <link rel="stylesheet" href="https://amazinaxel.com/css/cabin.css">
   <style>
-    /* typography.css declares its fonts as /fonts/*.woff2, which resolve
-       against the plotter's own origin and 404. Re-declare with absolute
-       URLs; these win because they come after the linked sheet.
-       font-display: optional, not swap: a font arriving after first paint
-       would reflow every line (layout shift). Preloaded above, so it's
-       normally in time; if not, the fallback stays for this visit. */
-    @font-face {
-      font-family: 'Hammersmith One'; font-style: normal; font-weight: 200;
-      font-display: optional;
-      src: url(https://amazinaxel.com/fonts/hammersmith-one.woff2) format('woff2');
-    }
-    @font-face {
-      font-family: 'Sora'; font-style: normal; font-display: optional;
-      src: url(https://amazinaxel.com/fonts/sora.woff2) format('woff2');
-    }
-
-    /* Page-specific bits the site sheets don't cover. */
-    #content { max-width: 40rem; padding-top: 2rem; }
+    #content { max-width: 40rem; }
     h1 { text-align: center; }
-    h2 { font-size: 1.4rem; margin: 0 0 .75rem; }
-    .innerCard {
-      background: var(--darkest2); border: 1px solid var(--darkest4);
-      border-radius: 0.5rem; padding: 1rem; margin-bottom: 1rem;
-    }
-    .row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem; }
-    .stack { display: flex; flex-direction: column; gap: .75rem; }
-    label { display: inline-flex; align-items: center; gap: .4rem; font-size: 1rem; }
+    h2 { margin-top: 0; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m) var(--l); }
+    .stack { display: flex; flex-direction: column; gap: var(--m); }
+    label { display: inline-flex; align-items: center; gap: var(--s); }
     input[type=number] { width: 5.5rem; }
-    input[type=file] { color: var(--lightest3); font-size: .9rem; max-width: 100%; }
-    button.secondary { background: var(--darkest3); }
-    button.danger { background: var(--red); }
-    button:disabled { opacity: .5; cursor: default; }
-    #uplog, #stlog, #status { font-size: .9rem; color: var(--lightest3); margin-top: .6rem; }
-    select { font-size: 1rem; }
-    /* The site sheet gives textareas a 10px margin and a 200px min-width,
-       which push a full-width one past the card's padding. */
-    textarea { width: 100%; margin: 0; min-width: 0; font-size: .9rem; resize: vertical; box-sizing: border-box; }
-    #stgrid { display: grid; gap: .4rem; }
+    #uplog, #stlog, #status { font-size: .9rem; color: var(--light3); }
+    textarea { width: 100%; resize: vertical; }
+    #stgrid { display: grid; gap: var(--s); }
     /* A class or id that sets display (flex rows, the grid) beats the hidden
        attribute's default, so hidden things showed anyway — e.g. the
        quality choice during a print. */
     [hidden] { display: none !important; }
-    #stgrid textarea { min-height: 3.5rem; }
-    progress {
-      width: 100%; height: .5rem; margin-top: .6rem;
-      accent-color: var(--blue2);
-    }
+    progress { width: 100%; }
   </style>
 </head>
 <body>
@@ -73,7 +34,7 @@
   <h1>Permablot</h1>
 
   <!-- upload -->
-  <div class="innerCard">
+  <div class="card">
     <h2>Upload</h2>
     <form id="up" class="stack" autocomplete="off">
       <input type="file" name="pdf" accept="application/pdf,.gcode" required>
@@ -95,7 +56,7 @@
   </div>
 
   <!-- text -->
-  <div class="innerCard">
+  <div class="card">
     <h2>Text</h2>
     <form id="st" class="stack" autocomplete="off">
       <div class="row">
@@ -115,14 +76,14 @@
   </div>
 
   <!-- machine control -->
-  <div class="innerCard">
+  <div class="card">
     <h2>Print</h2>
     <span id="status"></span>
     <progress id="prog" value="0" max="100" hidden></progress>
-    <div id="controls" class="row" style="margin-top:.6rem"></div>
+    <div id="controls" class="row"></div>
     <!-- Only shown while idle: quality applies to the next job, so changing
          it mid-print would be misleading. -->
-    <div id="quality" class="row" style="margin-top:.9rem">
+    <div id="quality" class="row">
       <label><input type="radio" name="q" value="draft" autocomplete="off"> Draft</label>
       <label><input type="radio" name="q" value="poster" autocomplete="off"> Poster</label>
     </div>
@@ -214,8 +175,8 @@
       $("#bprint").onclick = () => post("/print");
     } else {
       c.innerHTML =
-        '<button id="bpause" class="secondary"></button>' +
-        '<button id="bstop" class="danger">Stop</button>';
+        '<button id="bpause"></button>' +
+        '<button id="bstop" class="error">Stop</button>';
       $("#bpause").textContent = s.state === "paused" ? "Resume" : "Pause";
       $("#bpause").onclick = () => post("/pause");
       $("#bstop").onclick = () => post("/stop");
