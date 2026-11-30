@@ -194,7 +194,8 @@ void webui_init() {
     //
     // no-cache, not max-age: the browser revalidates every load, so a fresh
     // `uploadfs` (UI or stickers.json edits) shows up immediately instead of
-    // a day later. The files are a few KB, so the cost is nothing.
+    // a day later. The image holds only .gz files (gzip_www.py), whose ETag
+    // is the gzip CRC, so an unchanged file costs a 304 and no body.
     server.serveStatic("/", LittleFS, "/www/")
           .setDefaultFile("index.html")
           .setCacheControl("no-cache");
