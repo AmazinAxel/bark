@@ -12,12 +12,15 @@
 	<link rel="stylesheet" href="https://amazinaxel.com/css/cabin.css" crossorigin/>
 	<style>
 		/*
-		 * Flurry's rules, through cabin's variables: square, --b borders, and one spacing scale.
-		 * Inside a card every gap is --m (rows, label to field), except between buttons: one
-		 * border (--b), so a hover outline fills it exactly, and none inside a toggle, whose
-		 * buttons share a border. Cards are padded and spaced --l. Nothing is left to the
-		 * browser's own control look: spinners, the file button, select arrows and the progress
-		 * bar are all replaced below.
+		 * Layout only. Every color, border and control look is cabin.css's, which is flurry's
+		 * styling (see its header): nothing here recolors or restyles a cabin rule. If something
+		 * should look different, change it in cabin.css (and flurry), not here.
+		 * Spacing uses cabin's scale: --b borders, --s/--m/--l gaps.
+		 * Inside a card every gap is --m, except stacked fields and side-by-side buttons (--s, as
+		 * the shell spaces entries and action buttons). Cards are padded and spaced --l; only the
+		 * status card is .focused (blue3), and only while a job is live. Control looks (fields,
+		 * selects, button rows, pressed buttons, cards, <progress>) all come from cabin; only the file
+		 * button is built here, from cabin's .button.
 		 */
 
 		/* cabin paints html (the overscroll canvas) lighter than body; no footer here, so body
@@ -28,61 +31,21 @@
 		h2 { margin: 0; }
 		.card { display: flex; flex-direction: column; gap: var(--m); }
 		form { display: contents; }
-		/* Buttons sit one border apart (the site's launcher rows), so a hover outline fills the
-		   gap exactly; a message after them keeps the card's --m */
-		.row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--b); }
-		.log { margin-left: calc(var(--m) - var(--b)); color: var(--light3); }
+		/* An upload message after its buttons (cabin .buttons, --s apart) keeps the card's --m */
+		.log { margin-left: calc(var(--m) - var(--s)); color: var(--light3); }
 		.failed { color: var(--red); }
 
 		/* Label/field pairs on one grid; the label column is one fixed width (fits "Threshold") so
-		   fields line up across rows and across cards. One pair per row when narrow. */
-		.fields { display: grid; grid-template-columns: repeat(2, 5.5rem 1fr); align-items: center; gap: var(--m); }
+		   fields line up across rows and across cards. One pair per row when narrow. Rows stack
+		   --s apart like the shell's entries (passSave.rs), label to field --m. */
+		.fields { display: grid; grid-template-columns: repeat(2, 5.5rem 1fr); align-items: center; gap: var(--s) var(--m); }
 		@media (max-width: 30rem) { .fields { grid-template-columns: 5.5rem 1fr; } }
 		.fields > :is(input, select) { width: 100%; min-width: 0; }
-
-		/* Fields: no spinners (Firefox's and WebKit's), cabin's placeholder in a dimmed light3 */
-		input[type=number] { appearance: textfield; }
-		input::-webkit-inner-spin-button, input::-webkit-outer-spin-button { appearance: none; margin: 0; }
-		::placeholder { color: var(--light3); opacity: 0.5; }
-		textarea { display: block; width: 100%; resize: none; }
-
-		/* Select: the native arrow swapped for a flurry chevron (16 grid, 2 thick, 45deg), light1 */
-		select {
-			appearance: none;
-			padding-right: calc(16px + 2 * var(--m));
-			background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23eceff4' d='M1 5.4142L2.4142 4L8 9.5858L13.5858 4L15 5.4142L8 12.4142Z'/%3E%3C/svg%3E") right var(--m) center / 16px no-repeat, var(--glass);
-		}
-		option { background: var(--dark1); }
 
 		/* File picker: the input is hidden and its label is the control, a full-width cabin button */
 		#pick { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-		/* Segmented toggle: one control, so its buttons share their borders (no gap), pressed
-		   button in cabin's active blue */
-		.toggle { display: flex; }
-		.toggle button + button { margin-left: calc(-1 * var(--b)); }
-		/* Selected, as on the site (Launcher .selected): a blue2 edge, lighter than the blue3 fill.
-		   Raised so its border wins the edge it shares with a neighbour. */
-		[aria-pressed=true] { position: relative; z-index: 1; border-color: var(--blue2); }
-
-		/* Flurry's levelbar (the OSD): a --b blue2 frame, blue2 fill, light3 for the rest */
-		progress {
-			appearance: none;
-			display: block;
-			width: 100%;
-			height: 24px;
-			border: var(--b) solid var(--blue2);
-			background: var(--light3);
-		}
-		progress::-webkit-progress-bar { background: var(--light3); }
-		progress::-webkit-progress-value { background: var(--blue2); }
-		progress::-moz-progress-bar { background: var(--blue2); }
-
 		#stgrid { display: grid; gap: var(--m); }
-
-		/* A class or id that sets display (flex rows, the grids) beats the hidden attribute's
-		   default, so hidden things showed anyway (the quality toggle during a print). */
-		[hidden] { display: none !important; }
 	</style>
 </head>
 <body>
@@ -103,7 +66,7 @@
 				<label for="dpi">DPI</label><input type="number" id="dpi" name="dpi" value="300" min="50" max="600"/>
 				<label for="margin">Margin</label><input type="number" id="margin" name="margin" value="2" step="0.5" min="0"/>
 			</div>
-			<div class="row">
+			<div class="buttons">
 				<button id="upbtn" type="submit">Upload</button>
 				<button type="button" id="nocrop" aria-pressed="false">No crop</button>
 				<span id="uplog" class="log"></span>
@@ -119,13 +82,13 @@
 				<label for="font">Font</label><select id="font" name="font"></select>
 				<label for="padding">Padding</label><input type="number" id="padding" name="padding" step="0.5" min="0"/>
 			</div>
-			<div id="mode" class="toggle" role="group" aria-label="Text per sticker">
+			<div id="mode" class="buttons" role="group" aria-label="Text per sticker">
 				<button type="button" data-value="repeat" aria-pressed="true">Repeat text</button>
 				<button type="button" data-value="each" aria-pressed="false">Different text</button>
 			</div>
 			<textarea id="sttext" rows="4" placeholder="Text"></textarea>
 			<div id="stgrid" hidden></div>
-			<div class="row">
+			<div class="buttons">
 				<button id="stbtn" type="submit">Upload</button>
 				<span id="stlog" class="log"></span>
 			</div>
@@ -138,11 +101,11 @@
 	<section class="card">
 		<h2 id="status">Connecting...</h2>
 		<progress id="prog" value="0" max="100" hidden></progress>
-		<div class="row">
+		<div class="buttons">
 			<button type="button" id="bprint" hidden>Print</button>
 			<button type="button" id="bpause" hidden>Pause</button>
 			<button type="button" id="bstop" hidden>Stop</button>
-			<div id="quality" class="toggle" role="group" aria-label="Quality" hidden>
+			<div id="quality" class="buttons" role="group" aria-label="Quality" hidden>
 				<button type="button" data-value="draft" aria-pressed="false">Draft</button>
 				<button type="button" data-value="poster" aria-pressed="false">Poster</button>
 			</div>
@@ -194,7 +157,7 @@
 		el.addEventListener('input', () => { ui[key] = el.value; saveUi(); });
 	}
 
-	// Segmented toggles (#mode, #quality): exactly one button pressed, read back by value.
+	// Option rows (#mode, #quality): a row of buttons, exactly one pressed, read back by value.
 	function press(group, value) {
 		for (const b of $(group).children) b.setAttribute('aria-pressed', b.dataset.value === value);
 	}
@@ -229,6 +192,9 @@
 				s.state === 'paused' ? 'Paused' :
 				s.error ? 'Failed' : 'Ready';
 			status.classList.toggle('failed', idle && s.error);
+			// A live job (running or paused) is the page's focused card: blue3 border, as sway
+			// borders the focused window
+			status.parentElement.classList.toggle('focused', !idle);
 			$('#prog').hidden = idle;
 			$('#bprint').hidden = !idle;
 			$('#bpause').hidden = $('#bstop').hidden = idle;

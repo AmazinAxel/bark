@@ -84,6 +84,13 @@ replaced USB `tune.py`).
 - **CPU runs 80MHz when fully idle**, 240MHz before any motion
   (`stepper_wake()`): the step ISR's timing assumes `F_CPU`. WiFi is in
   modem-sleep except while a page holds /events open (event-driven).
+- **The web UI's look is cabin.css, which is Flurry's styling.** `data/www/index.html`
+  only does layout; colors, borders, control heights, the pressed button, the
+  `<progress>` levelbar, button rows (`.buttons`) and the focused card (`.card.focused`,
+  only the status card while a job is live) all come from `amazinaxel.com/css/cabin.css` (source:
+  `~/Projects/site/static/css/cabin.css`, each rule documented against the Flurry
+  file it mirrors). To change the look, change cabin (and Flurry), never override it
+  here. Deploy cabin before `uploadfs` when the UI starts relying on a new rule.
 - **No `String` in the job feed path.** Tens of thousands of lines × 2 heap
   allocs, competing with WiFi for a ~320KB heap.
 
