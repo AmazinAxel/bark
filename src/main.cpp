@@ -1,7 +1,6 @@
 #include "config.h"
 #include "planner.h"
 #include "stepper.h"
-#include "gcode.h"
 #include "settings.h"
 #include "webui.h"
 #include "job.h"
@@ -17,14 +16,13 @@ void setup() {
   // The user LED stays off for good. It's active LOW, so it's driven HIGH
   // rather than left floating, where it can glow faintly. Level first, then
   // output, so it never flashes on in between.
-  digitalWrite(LED_BUILTIN, HIGH);
+  gpio_set_level((gpio_num_t)LED_BUILTIN, 1);  // see stepper_init()
   pinMode(LED_BUILTIN, OUTPUT);
 
   wake_init();  // before anything that can wake the loop
   settings_load();
   plan_reset();
   stepper_init();
-  gcode_reset();
 
   // WiFi + HTTP run on core 0; Arduino's loop() (and so the gcode parser)
   // stays on core 1 alongside the step timer ISR.

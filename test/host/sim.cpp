@@ -27,6 +27,7 @@
 #include "settings.h"
 #include "stepper.h"
 #include "wake.h"
+#include "access.h"
 
 #include <stdarg.h>
 #include <functional>
@@ -87,9 +88,7 @@ int timer_isr_callback_add(timer_group_t g, timer_idx_t, timer_isr_t f, void *, 
     timers[g].isr = f; return 0;
 }
 int timer_start(timer_group_t, timer_idx_t) { return 0; }
-int timer_set_alarm_value(timer_group_t g, timer_idx_t, uint64_t v) { timers[g].alarm_us = v; return 0; }
 int timer_set_alarm(timer_group_t g, timer_idx_t, int en) { timers[g].enabled = en; return 0; }
-int timer_get_counter_value(timer_group_t, timer_idx_t, uint64_t *v) { *v = now_us(); return 0; }
 uint64_t timer_group_get_counter_value_in_isr(timer_group_t, timer_idx_t) { return now_us(); }
 void timer_group_set_alarm_value_in_isr(timer_group_t g, timer_idx_t, uint64_t v) { timers[g].alarm_us = v; }
 void timer_group_enable_alarm_in_isr(timer_group_t g, timer_idx_t) { timers[g].enabled = true; }
@@ -170,6 +169,27 @@ void sim_pin_write(uint8_t pin, bool level) {
                 } else {
                     if (events_since_start == 1)
                         CHECK(gap >= 150000, "started at %.0f events/s", 1e9 / gap);
+                    else if (events_since_start >= 2) {
+                        // A brief stop (a reversal, a pen block that needs
+                        // no travel) is still ramped on both sides. A ramp
+                        // ends no faster than ~2100 events/s (sqrt(2a) at the
+                        // highest accel), so a gap over 400µs is a stop, and
+                        // the step before it, and after it, must be slow.
+                        if (gap > 400000)
+                            CHECK(last_interval_ns >= 150000, "stopped from %.0f events/s",
+                                  1e9 / last_interval_ns);
+                        else if (last_interval_ns > 400000)
+                            CHECK(gap >= 150000, "started at %.0f events/s", 1e9 / gap);
+                        // In motion, speed changes along ramps: one event to
+                        // the next never more than 2.5x faster or slower. (A
+                        // start from rest is exactly 2x: sqrt(a/2) to sqrt(2a).)
+                        else {
+                            CHECK(gap * 5 >= last_interval_ns * 2, "sped up %.0f -> %.0f events/s",
+                                  1e9 / last_interval_ns, 1e9 / gap);
+                            CHECK(gap * 2 <= last_interval_ns * 5, "slowed %.0f -> %.0f events/s",
+                                  1e9 / last_interval_ns, 1e9 / gap);
+                        }
+                    }
                     last_interval_ns = gap;
                 }
             }
@@ -212,7 +232,6 @@ void sim_pin_write(uint8_t pin, bool level) {
     }
 }
 
-bool sim_pin_read(uint8_t pin) { return pins[pin]; }
 
 void sim_gpio_mask(uint32_t mask, int bank, bool level) {
     for (int b = 0; b < 32; b++)
@@ -232,6 +251,16 @@ void sim_on_file_read(size_t bytes) {
     uint64_t per = chaos ? (uint64_t)(rand() % 3 == 0 ? rand() % 20000 : rand() % 300)
                          : parse_ns_per_byte;
     run_isrs_until(now_ns + bytes * per);
+}
+
+// The end of every masked section (see stub/Arduino.h).
+void sim_preempt() {
+    if (in_isr) return;
+    // Under chaos, usually a few µs; now and then a stall of up to 2ms, as when
+    // a flash erase on the other core holds the loop up: long enough for the
+    // step ISR to finish blocks the loop is still re-planning.
+    uint64_t d = !chaos ? 0 : rand() % 50 ? (uint64_t)(rand() % 3000) : (uint64_t)(rand() % 2000000);
+    run_isrs_until(now_ns + d);
 }
 
 static void write_job(const std::string &gcode) {
@@ -314,7 +343,7 @@ struct Expect { std::vector<PenEvent> pens; int64_t m1, m2; };
 static Expect reference(const std::string &gcode, float x0, float y0) {
     Expect e{};
     float x = x0, y = y0, ox = 0, oy = 0;
-    uint32_t width = (uint32_t)servo_pen_up_us;
+    uint32_t width = (uint32_t)PEN_UP_US;
     size_t pos = 0;
     while (pos < gcode.size()) {
         size_t nl = gcode.find('\n', pos);
@@ -331,7 +360,7 @@ static Expect reference(const std::string &gcode, float x0, float y0) {
         if (px != std::string::npos) vx = strtof(ln.c_str() + px + 1, nullptr);
         if (py != std::string::npos) vy = strtof(ln.c_str() + py + 1, nullptr);
         if (mcode >= 0) {
-            uint32_t w = mcode == 3 ? servo_pen_down_us : servo_pen_up_us;
+            uint32_t w = mcode == 3 ? PEN_DOWN_US : PEN_UP_US;
             if (w != width) {
                 int64_t m1, m2;
                 to_motor_steps(x, y, &m1, &m2);
@@ -493,7 +522,7 @@ static void test_multi_block_lines() {
     CHECK(!job_had_error(), "multi-block line failed");
     Expect e = reference(g, 0, 0);
     CHECK(motor[0] == e.m1 && motor[1] == e.m2, "end position");
-    CHECK(servo_width == (uint32_t)servo_pen_up_us, "pen not up");
+    CHECK(servo_width == (uint32_t)PEN_UP_US, "pen not up");
     check_quiescent();
 }
 
@@ -505,7 +534,7 @@ static void test_out_of_bounds_aborts() {
     // Returned to the job's origin with the pen up.
     CHECK(motor[0] == 0 && motor[1] == 0, "not back at origin: (%lld,%lld)",
           (long long)motor[0], (long long)motor[1]);
-    CHECK(servo_width == (uint32_t)servo_pen_up_us, "pen not up");
+    CHECK(servo_width == (uint32_t)PEN_UP_US, "pen not up");
     check_quiescent();
 }
 
@@ -513,14 +542,15 @@ static void test_unsupported() {
     boot();
     // Harmless: skipped, the job completes.
     std::string ok = "G17\nG21 G90 G94\nG92 X0 Y0\nG4 P100\nM5\nG1 X5 Y5 F3000\nM3\n"
-                     "G1 X15 Y5 (inline comment)\nM5 ; trailing\nM18\nM84\nM30\n";
+                     "G1 X15 Y5 (inline comment)\nM5 ; trailing\nM0\nN10 G4 P5\nM18\nM84\nM30\n";
     run_job(ok);
     CHECK(!job_had_error(), "harmless codes aborted the job");
     CHECK(motor[0] == reference(ok, 0, 0).m1 && motor[1] == reference(ok, 0, 0).m2, "end position");
     check_quiescent();
     // Geometry-changing: each aborts.
     const char *bad[] = {"G2 X10 Y10 I5 J0", "G3 X10 Y10 I5 J0", "G91", "G20", "G28",
-                         "G92.1", "G53 G1 X5", "X5 Q", "G1 X--5", "M3 M5 M3", "G1 F-5 X1"};
+                         "G92.1", "G53 G1 X5", "X5 Q", "G1 X--5", "M3 M5 M3", "G1 F-5 X1",
+                         "G4 X1.5", "G52 X10 Y10", "G55 X5", "$110=5000"};
     for (const char *b : bad) {
         std::string g = std::string("G92 X0 Y0\nG1 X5 Y5 F3000\n") + b + "\nG1 X10 Y10\n";
         run_job(g);
@@ -536,7 +566,7 @@ static void test_pause_resume() {
     at_ms(2500, [] {
         CHECK(job_state() == JOB_PAUSED, "not paused");
         CHECK(stepper_is_idle() && plan_is_empty(), "still moving while paused");
-        CHECK(servo_width == (uint32_t)servo_pen_up_us, "pen down while paused");
+        CHECK(servo_width == (uint32_t)PEN_UP_US, "pen down while paused");
         CHECK(!pins[P_EN], "motors released while paused");
         CHECK(cpu_mhz == 80, "CPU not slowed while paused");
         job_resume();
@@ -560,7 +590,7 @@ static void test_stop_mid_move() {
     CHECK(t_stop != 0, "stop never sent");
     CHECK(!job_had_error(), "stop isn't an error");
     CHECK(motor[0] == 0 && motor[1] == 0, "not back at origin");
-    CHECK(servo_width == (uint32_t)servo_pen_up_us, "pen not up");
+    CHECK(servo_width == (uint32_t)PEN_UP_US, "pen not up");
     check_quiescent();
     // It decelerated rather than stopping dead: motor 1 was heading away
     // from the origin at full speed, and kept stepping that way, ever more
@@ -602,20 +632,7 @@ static void test_stop_during_pen_move() {
     run_job(g);
     CHECK(sent, "pen never moved");
     CHECK(motor[0] == 0 && motor[1] == 0, "not back at origin");
-    CHECK(servo_width == (uint32_t)servo_pen_up_us, "pen not up");
-    check_quiescent();
-}
-
-static void test_m0_pause_in_file() {
-    boot();
-    std::string g = "G92 X0 Y0\nM5\nG1 X10 Y10 F8000\nM3\nG1 X30 Y10\nM0\nG1 X30 Y30\nM5\n";
-    at_ms(3000, [] {
-        CHECK(job_state() == JOB_PAUSED, "M0 didn't pause");
-        job_resume();
-    });
-    run_job(g);
-    Expect e = reference(g, 0, 0);
-    CHECK(motor[0] == e.m1 && motor[1] == e.m2, "end position");
+    CHECK(servo_width == (uint32_t)PEN_UP_US, "pen not up");
     check_quiescent();
 }
 
@@ -637,7 +654,11 @@ static void test_edge_files() {
     run_job("G92 X0 Y0\nG1 X1 Y1 F3000" + std::string(200, ' ') + "\nG1 X2 Y2\n");
     CHECK(!job_had_error(), "overlong trailing whitespace aborted");
     check_quiescent();
-    run_job("G92 X0 Y0\n" + std::string(90, ' ') + "G1 X1 Y1 F3000 X2\n");
+    // Whitespace and comments don't count toward the limit; code does.
+    run_job("G92 X0 Y0\n" + std::string(90, ' ') + "G1 X1 Y1 F3000\n");
+    CHECK(!job_had_error(), "leading whitespace counted");
+    check_quiescent();
+    run_job("G92 X0 Y0\nG1 X1 Y1 F3000 N" + std::string(100, '1') + " X2\n");
     CHECK(job_had_error(), "overlong move accepted");
     check_quiescent();
     run_job("G92 X0 Y0\nG1 X5 Y5 F3000\n");  // no trailing pen, no newline issues
@@ -655,9 +676,16 @@ static void test_quality_settings() {
     job_set_quality("poster"); run();
     CHECK(strcmp(job_quality(), "poster") == 0, "poster not applied");
     CHECK(planner_max_accel_mm_s2 == 6000, "poster accel");
-    CHECK(EEPROM.commits == commits0 + 1, "poster: %d commits", EEPROM.commits - commits0);
+    // Saved when a job starts, not on the toggle: clicking back and forth
+    // writes nothing.
+    job_set_quality("draft"); run();
     job_set_quality("poster"); run();
-    CHECK(EEPROM.commits == commits0 + 1, "re-sent preset rewrote flash");
+    CHECK(EEPROM.commits == commits0, "toggles wrote flash: %d", EEPROM.commits - commits0);
+    run_job(random_drawing(4, 2));
+    CHECK(EEPROM.commits == commits0 + 1, "job start: %d commits", EEPROM.commits - commits0);
+    job_set_quality("poster"); run();
+    run_job(random_drawing(4, 2));
+    CHECK(EEPROM.commits == commits0 + 1, "unchanged preset rewrote flash");
     CHECK(!job_set_quality("bogus"), "bogus accepted");
     // Survives a reboot.
     settings_load();
@@ -755,9 +783,193 @@ static void test_chaos() {
             CHECK(motor[0] == o1 && motor[1] == o2, "seed %u: not back at origin", seed);
         else
             CHECK(motor[0] == e.m1 && motor[1] == e.m2, "seed %u: end position", seed);
-        CHECK(servo_width == (uint32_t)servo_pen_up_us, "seed %u: pen left down", seed);
+        CHECK(servo_width == (uint32_t)PEN_UP_US, "seed %u: pen left down", seed);
         check_quiescent();
     }
+}
+
+// Moves shorter than a step, and ones that cross a step boundary by a hair,
+// mid-polyline (converters write 3 decimals): no stall, no lurch, and the
+// path ends where it should.
+static void test_sub_step_moves() {
+    boot();
+    std::string g = "G92 X0 Y0\nM5\nG1 X10 Y10 F16000\nM3\n";
+    for (int i = 0; i < 40; i++) {
+        float x = 10 + i;
+        g += fmt("G1 X%.3f Y10 F4000\nG1 X%.3f Y10\nG1 X%.3f Y10.002\n", x, x + 0.001f * (i % 9 + 1),
+                 x + 0.0063f);
+    }
+    g += "M5\n";
+    run_job(g);
+    CHECK(!job_had_error(), "error");
+    Expect e = reference(g, 0, 0);
+    CHECK(motor[0] == e.m1 && motor[1] == e.m2, "end position");
+    // One pen-down polyline: the only pauses are the two pen moves (~60ms).
+    for (size_t i = 1; i < trace.size(); i++)
+        CHECK(trace[i].ns - trace[i - 1].ns < 100000000ull, "stalled %.0fms",
+              (trace[i].ns - trace[i - 1].ns) / 1e6);
+    check_quiescent();
+}
+
+// Stop while the pen is lifting: the return move must wait for it.
+static void test_stop_during_pen_lift() {
+    boot();
+    std::string g = "G92 X0 Y0\nM5\nG1 X10 Y10 F16000\nM3\nG1 X50 Y10 F4000\nM5\n"
+                    "G1 X60 Y60 F16000\nM3\nG1 X70 Y60\nM5\n";
+    bool sent = false;
+    std::function<void()> poll;
+    poll = [&] {
+        if (!sent && pen_travelling && pen_events.size() >= 2 &&
+            pen_events.back().width == (uint32_t)PEN_UP_US) {
+            job_stop(); sent = true; return;
+        }
+        if (!sent) at_ms(now_ns / 1e6 + 1, poll);
+    };
+    at_ms(1, poll);
+    run_job(g);
+    CHECK(sent, "pen never lifted");
+    CHECK(motor[0] == 0 && motor[1] == 0, "not back at origin");
+    CHECK(servo_width == (uint32_t)PEN_UP_US, "pen not up");
+    check_quiescent();
+}
+
+// A file that ends pen-down still leaves the pen up.
+static void test_pen_up_at_end() {
+    boot();
+    run_job("G92 X0 Y0\nG1 X5 Y5 F3000\nM3\nG1 X9 Y5\n");
+    CHECK(!job_had_error(), "error");
+    CHECK(servo_width == (uint32_t)PEN_UP_US, "pen left down");
+    check_quiescent();
+}
+
+// Modal state (G92 origin, G0, feedrate) doesn't leak into the next job.
+static void test_fresh_state_each_job() {
+    boot();
+    run_job("G1 X10 Y10 F3000\nG92 X0 Y0\nG0\n");
+    check_quiescent();
+    run_job("G1 X5 Y5\n");
+    int64_t m1, m2;
+    to_motor_steps(5, 5, &m1, &m2);
+    CHECK(motor[0] == m1 && motor[1] == m2, "ended at (%lld,%lld), want machine 5,5",
+          (long long)motor[0], (long long)motor[1]);
+    check_quiescent();
+}
+
+// Print while a stop's return move is still running, then stop that job
+// too: it returns to where the first job started, not mid-return.
+static void test_print_during_return() {
+    boot();
+    std::string a = "G92 X0 Y0\nM5\nG1 X60 Y60 F8000\nM3\nG1 X100 Y60 F4000\nG1 X100 Y100\nM5\n";
+    std::string b = "G1 X30 Y30 F8000\nM3\nG1 X60 Y30\nM5\n";
+    bool started_b = false;
+    std::function<void()> poll;
+    poll = [&] {
+        if (job_state() == JOB_IDLE && !plan_is_empty()) {
+            write_job(b);
+            CHECK(job_start(), "start during return refused");
+            started_b = true;
+            at_ms(now_ns / 1e6 + 300, [] { job_stop(); });
+            return;
+        }
+        at_ms(now_ns / 1e6 + 1, poll);
+    };
+    at_ms(1500, [&] { job_stop(); at_ms(now_ns / 1e6 + 1, poll); });
+    run_job(a);
+    CHECK(started_b, "never caught the return move");
+    CHECK(motor[0] == 0 && motor[1] == 0, "returned to (%lld,%lld), not the first origin",
+          (long long)motor[0], (long long)motor[1]);
+    check_quiescent();
+}
+
+// Line endings, NULs and words the parser must not misread.
+static void test_malformed_lines() {
+    boot();
+    run_job("G92 X0 Y0\rM5\rG1 X5 Y5 F3000\rM3\rG1 X9 Y5\rM5\r");
+    CHECK(!job_had_error(), "CR-only file errored");
+    int64_t m1, m2;
+    to_motor_steps(9, 5, &m1, &m2);
+    CHECK(motor[0] == m1 && motor[1] == m2, "CR-only file didn't draw");
+    check_quiescent();
+    const std::string bad[] = {
+        std::string("G1 X9\0 Y40", 10),                  // NUL mid-line
+        "G1 X1e2", "G1 Z5", "G1 X1 X2", "G1 X0x10", "G1 X5 F0",
+        "G1 X10 Y10 F3000 (;" + std::string(100, 'x') + ") X100",  // past the buffer
+    };
+    for (const std::string &b : bad) {
+        run_job("G92 X0 Y0\nG1 X5 Y5 F3000\n" + b + "\nG1 X10 Y10\n");
+        CHECK(job_had_error(), "'%.20s' didn't abort", b.c_str());
+        check_quiescent();
+    }
+}
+
+// Line numbers and M0 (skipped) don't disturb a job; M5 at the end of a move
+// line counts as the pen going up, so a pause there doesn't lift (and resume
+// doesn't lower) it.
+static void test_pen_tracking_mid_line() {
+    boot();
+    std::string g = "N1 G92 X0 Y0\nN2 M5\nN3 G1 X10 Y10 F8000\nN4 M3\nN5 G1 X30 Y10\nN6 M0\n"
+                    "N7 G1 X30 Y30\nN8 M5\n";
+    run_job(g);
+    Expect e = reference(g, 0, 0);
+    CHECK(motor[0] == e.m1 && motor[1] == e.m2, "end position");
+    check_quiescent();
+
+    pen_events.clear();
+    float x0, y0;
+    stepper_get_machine_position_mm(&x0, &y0);
+    g = "G92 X0 Y0\nM5\nG1 X10 Y10 F4000\nM3\nG1 X20 Y20 M5\nG1 X80 Y80 F2000\nM3\n"
+        "G1 X90 Y80\nM5\n";
+    double t = now_ns / 1e6;
+    at_ms(t + 1500, [] { job_pause(); });
+    at_ms(t + 6000, [] {
+        CHECK(job_state() == JOB_PAUSED, "not paused");
+        CHECK(servo_width == (uint32_t)PEN_UP_US, "pen down while paused");
+        job_resume();
+    });
+    run_job(g);
+    e = reference(g, x0, y0);
+    check_pens(e.pens);  // the pause added no pen moves: it was already up
+    CHECK(motor[0] == e.m1 && motor[1] == e.m2, "end position");
+    check_quiescent();
+}
+
+// Slower then faster with no pen change between: the junction is entered
+// no faster than the slow block cruises (planner prev_nominal_speed).
+static void test_x_slow_to_fast() {
+    boot();
+    run_job("G92 X0 Y0\nG1 X10 Y0 F600\nG1 X40 Y0 F12000\nM5\n");
+    CHECK(!job_had_error(), "error");
+    check_quiescent();
+}
+static void test_x_corner_slow_to_fast() {
+    boot();
+    run_job("G92 X0 Y0\nG1 X10 Y10 F600\nG1 X40 Y12 F12000\nM5\n");
+    CHECK(!job_had_error(), "error");
+    check_quiescent();
+}
+
+// The web server's request filters (access.h): the names the board is reached
+// by pass, anything a rebinding page or a lookalike domain could send doesn't.
+static void test_access() {
+    const char *pass[] = {"permablot.local", "PERMABLOT.local:80", "alechomelab",
+                          "alechomelab:8000", "alechomelab.tail1234.ts.net:8000",
+                          "192.168.1.5", "10.0.0.7:80"};
+    const char *fail[] = {"", ":80", "permablot", "permablot.local.", "permablot.attacker.example",
+                          "alechomelab.evil.com:8000", "alechomelab.ts.net.evil.com",
+                          "evil.ts.net", "1.2.3", "1.2.3.4.nip.io", "[::1]", "0x7f.0.0.1"};
+    for (const char *h : pass) CHECK(host_ok(h), "refused %s", h);
+    for (const char *h : fail) CHECK(!host_ok(h), "accepted %s", h);
+    CHECK(path_ok("/index.html") && path_ok("/"), "refused a plain path");
+    CHECK(!path_ok("/../job.gcode") && !path_ok("/www/.."), "accepted ..");
+}
+
+// Power-up: the drivers come up disabled (EN high) and STEP/DIR low, before
+// anything else runs. A level written with digitalWrite() before pinMode()
+// is lost on core 3, which would leave the motors energised from boot.
+static void test_boot_pins() {
+    boot();
+    CHECK(pins[P_EN], "drivers enabled at boot");
+    CHECK(!pins[P_STEP1] && !pins[P_STEP2] && !pins[P_DIR1] && !pins[P_DIR2], "STEP/DIR not low");
 }
 
 // ───────── main ─────────
@@ -774,13 +986,23 @@ static const Test tests[] = {
     {"pause_resume", test_pause_resume},
     {"stop_mid_move", test_stop_mid_move},
     {"stop_during_pen_move", test_stop_during_pen_move},
-    {"m0_pause_in_file", test_m0_pause_in_file},
     {"edge_files", test_edge_files},
     {"quality_settings", test_quality_settings},
     {"requests_while_idle", test_requests_while_idle},
     {"idle_is_silent", test_idle_is_silent},
     {"soft_limits_and_offsets", test_soft_limits_and_offsets},
     {"chaos", test_chaos},
+    {"sub_step_moves", test_sub_step_moves},
+    {"stop_during_pen_lift", test_stop_during_pen_lift},
+    {"pen_up_at_end", test_pen_up_at_end},
+    {"fresh_state_each_job", test_fresh_state_each_job},
+    {"print_during_return", test_print_during_return},
+    {"malformed_lines", test_malformed_lines},
+    {"pen_tracking_mid_line", test_pen_tracking_mid_line},
+    {"x_slow_to_fast", test_x_slow_to_fast},
+    {"x_corner_slow_to_fast", test_x_corner_slow_to_fast},
+    {"access", test_access},
+    {"boot_pins", test_boot_pins},
 };
 
 int main(int argc, char **argv) {

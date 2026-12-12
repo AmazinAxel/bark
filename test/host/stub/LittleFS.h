@@ -18,11 +18,6 @@ public:
         sim_on_file_read(r);
         return r;
     }
-    int available() {
-        if (!f_) return 0;
-        long p = ftell(f_);
-        return (int)(size() - (size_t)p);
-    }
     size_t position() { return f_ ? (size_t)ftell(f_) : 0; }
     size_t size() {
         if (!f_) return 0;

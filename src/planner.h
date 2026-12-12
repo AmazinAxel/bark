@@ -3,25 +3,19 @@
 #include <Arduino.h>
 #include "config.h"
 
-// Commands synchronized with the motion buffer. A sync block is a
-// zero-distance entry in the planner that fires its side-effect when the
-// stepper reaches it, so pen up/down happens at the correct point in the
-// motion stream, not prematurely when the line is parsed.
-enum SyncCmd : uint8_t {
-    SYNC_NONE  = 0,
-    SYNC_SERVO = 1,  // sync_arg = pulse width in µs
-};
+// A block is a move, or (pen_us != 0) a pen command: a zero-distance entry
+// that moves the pen when the stepper reaches it, so pen up/down happens at
+// the right point in the motion stream, not when the line is parsed.
 
 typedef struct {
-    // Motor-space step deltas (signed). direction_bits packs the signs:
+    // Motor-space step counts (absolute). direction_bits holds the signs:
     // bit 0 = motor1 negative, bit 1 = motor2 negative.
     int32_t  steps[2];
     uint8_t  direction_bits;
     uint32_t step_event_count;      // = max(|steps[0]|, |steps[1]|)
 
     // Cartesian geometry of the move
-    float millimeters;              // Cartesian length L (mm)
-    float unit_vec[2];              // Cartesian unit direction (for junction deviation)
+    float millimeters;              // length (mm): commanded, floored at what the steps travel
 
     // Cartesian velocity profile (mm/s). This is the authoritative profile.
     // Motor rates are derived from here by the stepper ISR via Bresenham.
@@ -31,20 +25,20 @@ typedef struct {
     float acceleration;             // mm/s², Cartesian, already clamped by motor constraint
 
     // Step-event-space profile (what the stepper ISR consumes).
-    // Derived from the Cartesian profile via: rate_events = v_tip * step_event_count / L
-    uint32_t initial_rate;          // step events / s at block entry
+    // Derived from the Cartesian profile via: rate_events = v_tip * step_event_count / L.
+    // The ISR takes a block's starting rate from the block before, and
+    // runs the lowest of: the ramp up from it, nominal_rate, and the ramp
+    // down to final_rate. decelerate_after is where the planner expects the
+    // ramp down to begin; once past it the block's plan is frozen.
     uint32_t nominal_rate;          // step events / s at nominal speed
     uint32_t final_rate;            // step events / s at block exit
     uint32_t accel_st;              // step events / s² in step-event space
-    uint32_t accelerate_until;      // step-event index where accel ends
     uint32_t decelerate_after;      // step-event index where decel begins
-    // step_event_count / L in 1/256 units (≤ ~29000), 0 for sync blocks. Lets
-    // the ISR carry a feed-hold decel into the next block with integer math.
+    // step_event_count / millimeters in 1/256 units (≤ ~29000), 0 for pen blocks.
+    // Lets the ISR carry a speed into the next block with integer math.
     uint32_t events_per_mm_q8;
 
-    // Synchronized side-effect (executed after this block's motion completes)
-    uint8_t  sync_cmd;
-    int32_t  sync_arg;
+    uint16_t pen_us;                // pen block: servo pulse width (µs); 0 = move
 } plan_block_t;
 
 
@@ -54,17 +48,12 @@ uint8_t plan_buffer_available();            // free slots, for the job feeder
 
 // Linear Cartesian move to machine coordinates. Returns true if queued; false
 // if the buffer is full OR the target is outside the soft-limit envelope
-// ($130/$131, when $20 is on). feedrate is in mm/min; 'rapid' uses the G0 cap.
+// (MAX_X_MM/MAX_Y_MM, always on). feedrate is in mm/min, > 0; 'rapid' uses the G0 cap.
 bool plan_buffer_line(float x_target_mm, float y_target_mm,
                       float feedrate_mm_min, bool rapid);
 
-// Soft-limit master switch ($20). On by default: there are no limit switches,
-// so an out-of-range move is a mechanical crash with nothing to stop it.
-extern bool planner_soft_limits_enabled;
-
-// Queue a sync command as a zero-distance block. Guarantees the side-effect
-// fires in-order relative to motion.
-bool plan_sync_command(uint8_t cmd, int32_t arg);
+// Queue a pen command (servo pulse width, µs) behind the motion before it.
+bool plan_pen(uint16_t pulse_us);
 
 // Return the block currently being executed by the stepper (at the tail of
 // the ring buffer), or nullptr if empty.
@@ -78,10 +67,8 @@ void plan_discard_current_block();
 void plan_get_position(float *x, float *y);
 void plan_set_position(float x, float y);   // re-anchor to the real position
 
-// Stream-side tunables (exposed for settings.cpp)
+// Limits, set from the quality preset by settings.cpp
 extern float planner_max_feedrate_mm_min;
 extern float planner_max_rapid_mm_min;
 extern float planner_max_accel_mm_s2;       // Cartesian cap (user)
-extern float planner_motor_max_accel_mm_s2; // Motor-space physical limit
-extern float planner_motor_max_rate_mm_min; // Motor-space physical limit
 extern float planner_junction_deviation_mm;

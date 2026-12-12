@@ -16,7 +16,7 @@
 //
 // Everything time-based is counted in those 20ms frames by the servo's own
 // interrupt — no software timers, nothing for loop() to poll:
-//   - travel: DEFAULT_PEN_MOVE_MS after a new target, the ISR flags the pen
+//   - travel: PEN_MOVE_MS after a new target, the ISR flags the pen
 //     as arrived and wakes the loop (see wake.h);
 //   - hold: a hobby servo only holds while pulsed, and holding is its worst
 //     case (powered, hunting around the setpoint, wearing the gears). The pen
@@ -26,8 +26,7 @@
 void penservo_init(uint8_t pin, uint16_t initial_us);
 
 // Command a pulse width in µs (1000 = one end, 2000 = the other). Returns
-// true if the target changed, i.e. the pen has to travel: the loop is woken
-// once it has arrived (penservo_arrived()). False means it's already there.
+// true while the pen is still travelling to it: the loop is woken once it has
+// arrived, and asking again with the same width then returns false. A
+// repeated request keeps the countdown and restarts the hold.
 bool penservo_move(uint16_t us);
-
-bool penservo_arrived();

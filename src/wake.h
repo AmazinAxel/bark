@@ -17,4 +17,4 @@ void wake_wait();        // loop(): sleep until woken
 void wake_loop();        // from another task
 // From an IRAM interrupt handler. Returns true if a context switch is due,
 // which the timer driver performs when the handler returns it.
-bool IRAM_ATTR wake_loop_from_isr();
+bool wake_loop_from_isr();  // IRAM_ATTR on the definition (wake.cpp)

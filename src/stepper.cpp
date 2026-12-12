@@ -1,7 +1,7 @@
 #include "stepper.h"
 #include "planner.h"
 #include "kinematics.h"
-#include "steptimer.h"
+#include "hwtimer.h"
 #include "wake.h"
 
 // IRAM_ATTR comes from config.h (via stepper.h).
@@ -29,43 +29,62 @@ static uint32_t events_done;      // step events completed in current block
 // stepper_get_machine_position_mm.
 static volatile int32_t motor_pos_steps[2] = {0, 0};
 
-// Current step-event rate (events/s): where a feed hold decelerates from.
+// Current step-event rate (events/s), in the current block's scale.
 static uint32_t current_rate = 0;
 
-// For decel-to-stop in feed-hold: we keep decelerating the current block
-// until rate reaches zero, then park in ST_HELD.
-static uint32_t hold_events_at_start;
-static uint32_t hold_start_rate;  // integer: read from the ISR, no FPU
+// The rate the current block actually began at, in its own scale: the
+// previous block's last rate converted at the same tip speed, or 0 from
+// rest. Its acceleration ramp starts from this, never from the planned
+// initial rate, so a plan that changed (or wasn't final) when the block
+// was loaded can't make the speed jump at the junction.
+static uint32_t block_start_rate = 0;
 
-// Set once the loop has sent the pen of the parked sync block on its way.
-static bool sync_started = false;
+// The step timer: group 0 (hwtimer.h). `alarm_us` is when the current ISR
+// was due. The next step is scheduled from that, not from whenever the ISR
+// got round to re-arming: counting from "now" would add the ISR's latency,
+// math and 2µs pulse to every period, running several percent slow at speed
+// and stretching every ramp.
+#define STEP_TG TIMER_GROUP_0
+static uint64_t alarm_us = 0;
 
-static bool drivers_on = false;
-
-static inline void IRAM_ATTR schedule_next_isr(uint32_t delay_us) {
-    if (delay_us < MIN_STEP_INTERVAL_US) delay_us = MIN_STEP_INTERVAL_US;
-    steptimer_arm(delay_us);
+// Start from rest: first ISR `delay_us` from now. At least the minimum
+// interval, since the last step may have been moments ago.
+static inline void IRAM_ATTR arm_from_now(uint32_t delay_us) {
+    alarm_us = hwtimer_now(STEP_TG) + delay_us;
+    hwtimer_alarm_at(STEP_TG, alarm_us);
 }
 
-static bool IRAM_ATTR stepper_isr();
+// Next step event, `interval_us` after the last one was due. If the ISR ran
+// so late that this is already past, the next step still keeps the minimum
+// spacing from now rather than catching up with one right behind it.
+static inline void IRAM_ATTR arm_next(uint32_t interval_us) {
+    if (interval_us < MIN_STEP_INTERVAL_US) interval_us = MIN_STEP_INTERVAL_US;
+    alarm_us += interval_us;
+    uint64_t soonest = hwtimer_now(STEP_TG) + MIN_STEP_INTERVAL_US;
+    if (alarm_us < soonest) alarm_us = soonest;
+    hwtimer_alarm_at(STEP_TG, alarm_us);
+}
+
+static bool stepper_isr(void *);  // IRAM_ATTR on the definition
 
 void stepper_init() {
     // Disable the drivers BEFORE making the pin an output. pinMode(OUTPUT)
     // immediately drives whatever is in the output register, which after reset
     // is 0 — and 0 is A4988 "enabled". Setting the level first means the pin
-    // goes straight from floating to disabled, with no enabled window.
-    digitalWrite(PIN_DRIVER_EN, HIGH);  // A4988: HIGH = disabled
+    // goes straight from floating to disabled, with no enabled window. The
+    // level is set with gpio_set_level(), which writes the register whatever
+    // the pin's mode: core 3's digitalWrite() ignores a pin until pinMode().
+    gpio_set_level((gpio_num_t)PIN_DRIVER_EN, 1);  // A4988: HIGH = disabled
     pinMode(PIN_DRIVER_EN,   OUTPUT);
-    digitalWrite(PIN_DRIVER_EN, HIGH);  // again: pinMode() reasserts the register
 
     // Park STEP/DIR low before driving them, for the same reason. PIN_MOTOR2_DIR
     // is GPIO44 (U0RXD) and PIN_SERVO is GPIO43 (U0TXD): the ROM bootloader owns
     // both until these lines run, so they arrive here in an unknown state. With
     // the drivers already disabled above, any glitch on them is harmless.
-    digitalWrite(PIN_MOTOR1_STEP, LOW);
-    digitalWrite(PIN_MOTOR1_DIR,  LOW);
-    digitalWrite(PIN_MOTOR2_STEP, LOW);
-    digitalWrite(PIN_MOTOR2_DIR,  LOW);
+    gpio_set_level((gpio_num_t)PIN_MOTOR1_STEP, 0);
+    gpio_set_level((gpio_num_t)PIN_MOTOR1_DIR, 0);
+    gpio_set_level((gpio_num_t)PIN_MOTOR2_STEP, 0);
+    gpio_set_level((gpio_num_t)PIN_MOTOR2_DIR, 0);
     pinMode(PIN_MOTOR1_STEP, OUTPUT);
     pinMode(PIN_MOTOR1_DIR,  OUTPUT);
     pinMode(PIN_MOTOR2_STEP, OUTPUT);
@@ -73,9 +92,9 @@ void stepper_init() {
 
     // Standard position servo: command pen-up position and hold. The target is
     // passed into init so the very first pulse is already the right one.
-    penservo_init(PIN_SERVO, DEFAULT_PEN_UP_US);
+    penservo_init(PIN_SERVO, PEN_UP_US);
 
-    steptimer_init(stepper_isr);
+    hwtimer_init(STEP_TG, stepper_isr);
 
     state = ST_IDLE;
 }
@@ -83,16 +102,12 @@ void stepper_init() {
 void stepper_reset() {
     // Clear execution state but DO NOT zero motor_pos_steps: the motors are
     // physically wherever they are, and the next plan starts from there.
-    // Disarm first so the ISR can't fire midway through clearing state.
-    steptimer_cancel();
-    digitalWrite(PIN_MOTOR1_STEP, LOW);
-    digitalWrite(PIN_MOTOR2_STEP, LOW);
+    // Disarm first so the ISR can't fire midway through clearing state (it
+    // may be armed for a start that never ran). Every ISR exit has already
+    // lowered STEP, and load_next_block() re-initialises the rest.
+    hwtimer_cancel(STEP_TG);
     state = ST_IDLE;
     cur = nullptr;
-    sync_started = false;
-    events_done = 0;
-    counter_m1 = counter_m2 = 0;
-    current_rate = 0;
 }
 
 bool stepper_is_idle()    { return state == ST_IDLE; }
@@ -103,10 +118,7 @@ bool stepper_is_stopped() {
 
 void stepper_set_drivers(bool on) {
     digitalWrite(PIN_DRIVER_EN, on ? LOW : HIGH);  // A4988: LOW = enabled
-    drivers_on = on;
 }
-
-bool stepper_drivers_on() { return drivers_on; }
 
 // CPU clock: 80MHz (the floor WiFi allows) while idle, 240MHz for motion.
 // The step ISR's pulse timing and cycle budget assume F_CPU, so the only
@@ -128,18 +140,22 @@ void stepper_power_save() {
 }
 
 void stepper_wake() {
-    if (state == ST_IDLE && !plan_is_empty()) {
-        cpu_full_speed();
-        schedule_next_isr(10);
-    }
+    if (state != ST_IDLE || plan_is_empty()) return;
+    cpu_full_speed();
+    // Masked: the ISR, already armed by an earlier wake, could fire between
+    // the check and the arm and schedule its own next step, which this would
+    // then overwrite with "10µs from now".
+    noInterrupts();
+    if (state == ST_IDLE) arm_from_now(MIN_STEP_INTERVAL_US);
+    interrupts();
 }
 
 void stepper_feed_hold() {
-    if (state == ST_RUNNING) {
-        hold_events_at_start = events_done;
-        hold_start_rate = current_rate;
-        state = ST_FEED_HOLD;
-    }
+    // Masked: the step ISR runs on this core and could finish or switch the
+    // block between the check and the writes, leaving a hold with no timer.
+    noInterrupts();
+    if (state == ST_RUNNING) state = ST_FEED_HOLD;
+    interrupts();
 }
 
 // In ST_WAIT_SYNC the block is a zero-length sync marker the main loop owns,
@@ -163,21 +179,15 @@ void stepper_get_machine_position_mm(float *x, float *y) {
 
 // ─────── Sync blocks (main loop side) ───────
 //
-// The ISR wakes the loop when it parks on a pen block. The first pass sends
-// the pen on its way; if it has to travel, the servo ISR wakes the loop
-// again once it has arrived, and that pass releases the block. No ISR is
-// armed while parked, so nothing races with this.
+// The ISR wakes the loop when it parks on a pen block. Each pass asks the
+// servo for the block's width: the first sends the pen on its way, and if
+// it has to travel the servo ISR wakes the loop again once it has arrived,
+// when the same request reports it settled and the block is released. No
+// step ISR is armed while parked, so nothing races with this.
 void stepper_service() {
     if (state != ST_WAIT_SYNC || cur == nullptr) return;
 
-    if (!sync_started) {
-        sync_started = true;
-        if (penservo_move((uint16_t)cur->sync_arg)) return;  // travelling
-    } else if (!penservo_arrived()) {
-        return;
-    }
-
-    sync_started = false;
+    if (penservo_move(cur->pen_us)) return;  // still travelling
     cur = nullptr;
     plan_discard_current_block();
     state = ST_IDLE;
@@ -193,7 +203,7 @@ static void IRAM_ATTR load_next_block() {
         current_rate = 0;
         return;
     }
-    if (cur->sync_cmd != SYNC_NONE) {
+    if (cur->pen_us) {
         // Sync block; hand off to main loop.
         state = ST_WAIT_SYNC;
         current_rate = 0;
@@ -218,9 +228,9 @@ static void IRAM_ATTR load_next_block() {
 // integer sqrt is exact for our purposes and pulls in no libm at all. Binary
 // digit-by-digit method: fully branch-predictable, no FPU, no flash access.
 //
-// Real inputs are v² ≤ ~1e9, so the 32-bit path (half the iterations, and
-// native-width ops on this 32-bit core) is the one that runs; it matches the
-// 64-bit one exactly over the whole uint32 range.
+// compute_rate() only asks for roots below nominal² (≤ ~1.6e9; rates ≤ ~40k
+// events/s), so the 32-bit path (half the iterations, native-width ops on
+// this 32-bit core) is the one that runs; it matches the 64-bit one exactly.
 static inline uint32_t IRAM_ATTR isqrt(uint64_t n) {
     if (n <= 0xFFFFFFFFu) {
         uint32_t m = (uint32_t)n, rem = 0, root = 0;
@@ -255,20 +265,33 @@ static inline uint32_t IRAM_ATTR isqrt(uint64_t n) {
 // the network stack was busy. All the inputs here are integer step rates
 // anyway, so 64-bit ints cover the range with room to spare
 // (max rate 40000 => v² = 1.6e9, fits in uint64 easily).
+//
+// The rate after k of the block's events: the lowest of three curves — the
+// acceleration ramp from the rate the block actually began at, the cruise,
+// and the deceleration ramp down to the planned exit. Taking the minimum
+// rather than switching phases at planned breakpoints keeps the speed
+// continuous even if the plan changed while the block was running.
 static inline uint32_t IRAM_ATTR compute_rate(uint32_t k) {
-    if (k < cur->accelerate_until) {
-        // v² = v0² + 2·a·k  (in step-event space)
-        uint64_t vsq = (uint64_t)cur->initial_rate * cur->initial_rate
-                     + 2ULL * cur->accel_st * k;
-        return isqrt(vsq);
-    } else if (k < cur->decelerate_after) {
-        return cur->nominal_rate;
-    } else {
-        uint32_t remaining = cur->step_event_count - k;
-        uint64_t vsq = (uint64_t)cur->final_rate * cur->final_rate
-                     + 2ULL * cur->accel_st * remaining;
-        return isqrt(vsq);
-    }
+    // A ramp only binds where it is below the cruise, so its root is taken
+    // only then: the argument is then under nominal² (< 2³², rates ≤ ~40k)
+    // and isqrt stays on its 32-bit path. A long block's ramp-down term alone
+    // can reach ~1e11, which would otherwise mean a 64-bit root every step.
+    uint32_t r = cur->nominal_rate;
+    uint64_t r_sq = (uint64_t)r * r;
+    uint64_t up_sq = (uint64_t)block_start_rate * block_start_rate
+                   + 2ULL * cur->accel_st * k;
+    if (up_sq < r_sq) { r = isqrt(up_sq); r_sq = up_sq; }
+    uint64_t down_sq = (uint64_t)cur->final_rate * cur->final_rate
+                     + 2ULL * cur->accel_st * (cur->step_event_count - k);
+    if (down_sq < r_sq) r = isqrt(down_sq);
+    return r;
+}
+
+// The step rate starting from rest: sqrt(a/2), the speed reached after one
+// step at constant acceleration. Never 0: it's a divisor.
+static inline uint32_t IRAM_ATTR rest_rate() {
+    uint32_t r = isqrt((uint64_t)cur->accel_st / 2);
+    return r ? r : 1;
 }
 
 // Finish a step pulse started at cycle count `start`: wait out whatever is
@@ -282,7 +305,7 @@ static inline void IRAM_ATTR end_step_pulse(uint32_t start) {
 
 // Called from the timer alarm IRQ. Returns true if it woke the loop task
 // (a planner slot freed, a pen block reached, or motion stopped).
-static bool IRAM_ATTR stepper_isr() {
+static bool IRAM_ATTR stepper_isr(void *) {
     // Parked states are only left by the loop, which re-arms the timer.
     if (state == ST_HELD || state == ST_WAIT_SYNC) return false;
 
@@ -290,7 +313,14 @@ static bool IRAM_ATTR stepper_isr() {
         load_next_block();
         if (state == ST_WAIT_SYNC) return wake_loop_from_isr();
         if (state == ST_IDLE) return false;
-        // ST_RUNNING with fresh block: fall through to emit first step event
+        // A fresh block from rest (after a pen block, or with the planner
+        // drained). Its first step waits one from-rest interval rather than
+        // going out now: after a pen block that needed no travel, "now" is
+        // a few µs after the last step of the move before, which would be a
+        // speed jump at the very point that move decelerated to a stop.
+        current_rate = block_start_rate = 0;
+        arm_next(1000000UL / rest_rate());
+        return false;
     }
 
     // Emit one step event (Bresenham).
@@ -326,75 +356,61 @@ static bool IRAM_ATTR stepper_isr() {
         end_step_pulse(pulse_start);
         // A planner slot is free: the job feeder can queue another line.
         woke = wake_loop_from_isr();
-        // A feed hold that hasn't finished decelerating carries on into the
-        // next motion block, so the stop is a continuous ramp rather than an
-        // abrupt halt at the block boundary. The rate is in step events/s,
-        // whose scale differs per block, so convert it at the same tip speed.
-        // A pen block or an empty planner ends the hold here: the planner
+        uint32_t prev_epm = cur->events_per_mm_q8;
+        uint32_t prev_final = cur->final_rate;
+        bool holding = state == ST_FEED_HOLD;
+        cur = nullptr;
+        plan_discard_current_block();
+        plan_block_t *next = plan_get_current_block();
+        // A feed hold ends at a pen block or an empty planner: the planner
         // already brought the speed to zero for those.
-        if (state == ST_FEED_HOLD) {
-            uint32_t prev_epm = cur->events_per_mm_q8;
-            cur = nullptr;
-            plan_discard_current_block();
-            plan_block_t *next = plan_get_current_block();
-            if (next == nullptr || next->sync_cmd != SYNC_NONE ||
-                prev_epm == 0 || next->events_per_mm_q8 == 0) {
-                state = ST_HELD;
-                current_rate = 0;
-                return woke;
-            }
-            load_next_block();                 // sets ST_RUNNING
-            hold_start_rate = current_rate * next->events_per_mm_q8 / prev_epm;
-            hold_events_at_start = 0;
-            state = ST_FEED_HOLD;
-        } else {
-            cur = nullptr;
-            plan_discard_current_block();
-            load_next_block();
-            if (state == ST_IDLE || state == ST_WAIT_SYNC) return woke;
+        if (holding && (next == nullptr || next->pen_us)) {
+            state = ST_HELD;
+            current_rate = 0;
+            return woke;
         }
-        // Need to compute first-step interval of the new block.
+        load_next_block();
+        if (state == ST_IDLE || state == ST_WAIT_SYNC) return woke;
+        // Carry the speed into the new block: the rate is in step events/s,
+        // whose scale differs per block, so convert it at the same tip speed,
+        // and never above the new block's cruise. Outside a hold, never above
+        // the exit the last block was planned for either: a planned stop
+        // (exit 0) starts the next block from rest. A hold carries on
+        // decelerating from there, so a stop is one continuous ramp.
+        uint32_t from = (holding || current_rate < prev_final) ? current_rate : prev_final;
+        uint64_t r = (uint64_t)from * cur->events_per_mm_q8 / prev_epm;
+        current_rate = block_start_rate =
+            r < cur->nominal_rate ? (uint32_t)r : cur->nominal_rate;
+        if (holding) state = ST_FEED_HOLD;
     }
 
     // Compute next step-event rate.
     uint32_t rate;
     if (state == ST_FEED_HOLD) {
-        // Decel to zero from hold_start_rate at block's accel rate.
-        uint32_t k_since_hold = events_done - hold_events_at_start;
-        // Integer, for the same FPU reason as compute_rate(). This subtracts,
-        // so compare before subtracting rather than letting it wrap.
-        uint64_t v0sq = (uint64_t)hold_start_rate * hold_start_rate;
-        uint64_t drop = 2ULL * cur->accel_st * k_since_hold;
-        // Stop once down to the speed a start from rest begins at (the
-        // sqrt(a/2) below). Ramping on toward zero only adds a crawl: a last
-        // step or two tens of ms apart, delaying the stop for nothing.
-        if (drop + cur->accel_st / 2 >= v0sq) {
+        // Decelerate at the block's rate, one step at a time: v² drops by
+        // 2·a per step. Stop once down to the speed a start from rest begins
+        // at (sqrt(a/2)): ramping on toward zero only adds a crawl, a last
+        // step or two tens of ms apart. Compare before subtracting.
+        uint64_t vsq = (uint64_t)current_rate * current_rate;
+        uint64_t drop = 2ULL * cur->accel_st;
+        if (vsq <= drop + cur->accel_st / 2) {
             end_step_pulse(pulse_start);
             state = ST_HELD;
             current_rate = 0;
             return wake_loop_from_isr() || woke;
         }
-        rate = isqrt(v0sq - drop);
+        rate = isqrt(vsq - drop);
     } else {
         rate = compute_rate(events_done);
     }
 
-    if (rate == 0) {
-        // Starting from rest (v_entry=0): compute_rate(0) returns 0 because
-        // the accel ramp is v=sqrt(2·a·k), which is zero at k=0. Falling
-        // back to rate=1 gives a 1-second first-step period, which compounds
-        // to 10+ s of stall on any pattern with many full-stop junctions
-        // (180° reversals, pen blocks). Use the kinematic first-step rate
-        // sqrt(a/2) — the speed you'd reach after advancing one step at
-        // constant accel from rest.
-        // Never 0 after this: it's a divisor below.
-        rate = (cur->accel_st > 0) ? isqrt((uint64_t)cur->accel_st / 2) : 1;
-        if (rate < 1) rate = 1;
-    }
+    // Only a block entered from rest at its first event, where the ramp is
+    // still at zero: use the from-rest rate.
+    if (rate == 0) rate = rest_rate();
     current_rate = rate;
 
     uint32_t interval_us = 1000000UL / rate;
     end_step_pulse(pulse_start);
-    schedule_next_isr(interval_us);
+    arm_next(interval_us);
     return woke;
 }

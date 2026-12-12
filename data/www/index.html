@@ -3,6 +3,10 @@
 <head>
 	<meta charset="utf-8"/>
 	<meta name="viewport" content="width=device-width, initial-scale=1"/>
+	<!-- Scripts only from here and the two hosts below; nothing can be posted elsewhere
+	     or loaded as a plugin (framing is refused by the board's X-Frame-Options header). 'unsafe-inline' is the page's own module; 'unsafe-eval' and blob:
+	     are pdf.js (font programs, and the wrapper it starts its cross-origin worker from). -->
+	<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://amazinaxel.com https://cdnjs.cloudflare.com; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://amazinaxel.com https://cdnjs.cloudflare.com; worker-src blob: https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://amazinaxel.com; font-src 'self' data: blob: https://amazinaxel.com https://cdnjs.cloudflare.com; connect-src 'self' data: blob: https://amazinaxel.com https://cdnjs.cloudflare.com; img-src 'self' data: blob: https://amazinaxel.com; object-src 'none'; base-uri 'none'; form-action 'self'"/>
 	<title>Permablot</title>
 	<link rel="icon" href="https://amazinaxel.com/favicon.ico"/>
 	<!-- Look comes from amazinaxel.com (cabin.css), so the plotter UI restyles along with the site.
@@ -113,6 +117,15 @@
 	</section>
 </div>
 
+<!-- Integrity for the pinned CDN files: a changed byte fails the load instead of running. Not the
+     pdf.js worker: pdf.js imports it inside the worker, where this map doesn't apply. Not
+     for convert.js, cabin.css or the fonts: they're the site's own and change with each of its
+     deploys, which a hash here would break until the next uploadfs. -->
+<script type="importmap">
+{ "integrity": {
+	"https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.min.mjs": "sha384-+0ti2moQlmLN7WZHE2RHIf5lV8hHxhxEalN0il3YZceG26fUPyOkR0hp9daxk1i7"
+} }
+</script>
 <script type="module">
 	// convert.js is served from the site, not the board: keeps the XIAO's flash and its uplink
 	// free for gcode. Update it there, not here. Imported only when a PDF is converted: a static
@@ -171,7 +184,8 @@
 	// so a failed click never becomes an unhandled rejection.
 	async function post(url, body) {
 		try {
-			const r = await fetch(url, { method: 'POST', body });
+			// The header is what tells the board this came from its own page (see webui.cpp).
+			const r = await fetch(url, { method: 'POST', body, headers: { 'X-Permablot': '1' } });
 			return await r.json();
 		} catch {
 			return {};
@@ -208,8 +222,13 @@
 		shown = s;
 	}
 
-	$('#bprint').addEventListener('click', () => post('/print'));
-	$('#bpause').addEventListener('click', () => post('/pause'));
+	// Refused with nothing uploaded, an upload still writing, or a start pending; the next
+	// state change from the board replaces the message.
+	$('#bprint').addEventListener('click', async () => {
+		if (!(await post('/print')).ok) { $('#status').textContent = 'Not ready'; shown = { ...shown, state: null }; }
+	});
+	// What the button says is what's sent, so a stale page can't resume by "pausing".
+	$('#bpause').addEventListener('click', () => post(shown.state === 'paused' ? '/resume' : '/pause'));
 	$('#bstop').addEventListener('click', () => post('/stop'));
 	// The toggle moves on click; a refusal (a job started meanwhile, board unreachable) changes
 	// nothing on the board, so no SSE event would put it back: undo it here.
@@ -218,10 +237,12 @@
 	});
 
 	// ───── Upload ─────
-	// Both forms upload the same way, and say only one of three things:
-	// Uploading..., Ready to print, or Failed.
+	// Both forms upload the same way, and say only one of four things:
+	// Uploading..., Ready to print, Failed, or (while a job runs) Busy.
 	async function upload(btn, log, makeGcode) {
 		const say = (m) => ($(log).textContent = m);
+		// The board refuses an upload during a job (it would replace the file being drawn).
+		if (shown.state !== 'idle') { say('Busy'); return; }
 		$(btn).disabled = true;
 		say('Uploading...');
 		try {
@@ -289,6 +310,8 @@
 		opentypeReady ??= new Promise((ok, fail) => {
 			const s = document.createElement('script');
 			s.src = OPENTYPE;
+			s.integrity = 'sha384-3TaxGqyHrMuRIWY5Z5WHNIzgNRqGIUJE+mk6tm+g1wkm9Ux2kUyOLfy9AsNWXA6u';
+			s.crossOrigin = 'anonymous';
 			s.onload = ok;
 			s.onerror = () => { opentypeReady = null; fail(new Error('opentype')); };
 			document.head.appendChild(s);
@@ -435,7 +458,8 @@
 	// as X = page y, Y = page x.
 	function stickersToGcode(font, s, texts, pad) {
 		const boxW = s.width - 2 * pad, boxH = s.height - 2 * pad;
-		if (boxW <= 0 || boxH <= 0) throw new Error('padding');
+		// An empty field is NaN, which slips past <= 0; negative padding draws off the sheet.
+		if (!Number.isFinite(pad) || pad < 0 || boxW <= 0 || boxH <= 0) throw new Error('padding');
 		const g = ['G92 X0 Y0', 'M5'];
 		let pos = [0, 0];
 		for (let r = 0; r < s.rows; r++) {
@@ -486,12 +510,14 @@
 		if (!('padding' in ui)) st.padding.value = sheet()?.padding ?? 0;
 		buildGrid();
 	}
-	if (ui.stickers) applyStickers(ui.stickers);
+	// A saved copy that no longer applies (hand-edited into another shape) is dropped rather
+	// than thrown here, which would stop the rest of this script, live state included.
+	try { if (ui.stickers) applyStickers(ui.stickers); } catch { delete ui.stickers; }
 	fetch('/stickers.json').then((r) => r.json()).then((j) => {
 		if (JSON.stringify(j) === JSON.stringify(ui.stickers)) return;
+		applyStickers(j); // saved only once it has applied
 		ui.stickers = j;
 		saveUi();
-		applyStickers(j);
 	}).catch(() => {});
 
 	st.addEventListener('submit', (e) => {
@@ -518,6 +544,12 @@
 	es.onmessage = (e) => {
 		try { localStorage.setItem('permablot-state', e.data); } catch {}
 		render(JSON.parse(e.data));
+	};
+	// Lost (board off, WiFi down): say so instead of showing the last state as if live.
+	// EventSource reconnects by itself; the board's first message re-renders everything.
+	es.onerror = () => {
+		$('#status').textContent = 'Offline';
+		shown = {};
 	};
 </script>
 </body>

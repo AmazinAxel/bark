@@ -28,14 +28,16 @@ void job_set_on_change(void (*cb)());
 // finishes jobs, and releases the motors once idle.
 void job_service();
 
-// Controls. Safe to call from the HTTP task on the other core: these only
+// Controls. Safe to call from the HTTP task on core 0: these only
 // set a flag and wake the loop, which applies it on the parser's core.
 bool job_start();
-void job_pause();   // pause at the next line boundary, lifting the pen
+void job_pause();   // stop feeding; the pen lifts once queued motion has run
 void job_resume();
 void job_stop();    // abort, lift pen, return to job origin
 
 JobState job_state();
+// Idle with no start pending: nothing is reading or about to read JOB_PATH.
+bool     job_idle();
 uint8_t  job_progress();   // 0-100: share of the file fed to the parser
 
 // True if the last job stopped on an error (e.g. a move outside the work

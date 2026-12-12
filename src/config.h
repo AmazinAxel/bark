@@ -52,27 +52,27 @@ static inline void IRAM_ATTR isr_delay_us_since(uint32_t start, uint32_t us) {
 // same value because they're identical.
 #define STEPS_PER_MM     80.0f
 
-// ───── Motor physical limits ─────
-#define MOTOR_MAX_RATE_MM_MIN  16402.0f   // mm/min, motor-space
-#define MOTOR_MAX_ACCEL_MM_S2  16606.0f   // mm/s², motor-space
+// Feedrate a job's G1 moves use until its first F word.
+#define DEFAULT_FEEDRATE_MM_MIN  8000.0f
 
-// ───── Cartesian defaults ─────
-#define DEFAULT_MAX_FEEDRATE_MM_MIN  16402.0f   // mm/min
-#define DEFAULT_MAX_RAPID_MM_MIN     16401.0f   // mm/min
-#define DEFAULT_MAX_ACCEL_MM_S2      16606.0f   // mm/s²
-#define DEFAULT_JUNCTION_DEVIATION       0.05f
+// ───── Motor limits ─────
+// Motor-space caps measured by the calibrator (docs/CALIBRATION.md): real
+// hardware limits, exceeding them skips steps. They bind on every move;
+// the quality presets (settings.cpp) only set the Cartesian caps below them.
+#define MOTOR_MAX_RATE_MM_MIN  13121.0f   // mm/min, one motor
+#define MOTOR_MAX_ACCEL_MM_S2  19927.0f   // mm/s², one motor
 
 // ───── Work envelope ─────
 // Physical Blot work area: 125 × 125 mm, measured from wherever the pen sat
 // at power-on (machine 0,0). Jobs set their own origin with `G92 X0 Y0`.
-#define DEFAULT_MAX_X_MM   125.0f
-#define DEFAULT_MAX_Y_MM   125.0f
+#define MAX_X_MM   125.0f
+#define MAX_Y_MM   125.0f
 
 // ───── Servo / pen ─────
 // Standard position servo: 1000 = one end, 1500 = center, 2000 = other end.
-#define DEFAULT_PEN_UP_US        1000
-#define DEFAULT_PEN_DOWN_US      1350
-#define DEFAULT_PEN_MOVE_MS        60   // time for servo to reach target position
+#define PEN_UP_US        1000
+#define PEN_DOWN_US      1350
+#define PEN_MOVE_MS        60   // time for servo to reach target position
 
 // ───── Planner ─────
 #define PLANNER_BUFFER_SIZE   16        // number of blocks — must be power of 2
@@ -85,16 +85,9 @@ static inline void IRAM_ATTR isr_delay_us_since(uint32_t start, uint32_t us) {
 // ───── Stepper ISR ─────
 // Minimum step pulse HIGH time for A4988 (datasheet: 1 µs). We hold 2 µs.
 #define STEP_PULSE_US         2
-// Guard against sub-microsecond ISR re-entry; minimum scheduled interval.
+// Minimum interval between scheduled step events. A step ISR that runs late
+// catches up (stepper.cpp arm_next()), so two events can then be closer.
 #define MIN_STEP_INTERVAL_US  25        // → max ~40 kHz step events / 500 mm/s
 
 // ───── G-code ─────
 #define LINE_BUFFER_SIZE     96
-
-// What became of a G-code line. Only the job runner looks at this: OK and
-// SKIPPED carry on, ERROR aborts the print.
-enum StatusCode : uint8_t {
-    STATUS_OK,
-    STATUS_SKIPPED,  // unsupported but harmless (G17, M18, ...): no geometry
-    STATUS_ERROR,    // malformed, out of bounds, or would misplace geometry
-};

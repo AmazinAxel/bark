@@ -4,7 +4,7 @@
 
 This is the spec for a **web-based calibrator**, not yet built. It replaces `tune.py`, a USB script that drove the same procedure over serial before USB input was removed from the firmware. Everything here is what that tool did and why; the web version should do the same through the board's web UI.
 
-The limits in `$110`/`$112`/`$120`/`$122` decide how fast the machine can plot before it starts skipping steps. The compiled-in defaults (`src/config.h`) are the *measured* limits of one particular Blot, not conservative starting points, so on a machine with different belts, motors or driver current they may be too high. Calibrating finds the machine's real ceiling and backs off to a safety margin.
+The limits in `$110`/`$112`/`$120`/`$122` decide how fast the machine can plot before it starts skipping steps. Today they live in the quality presets (`src/settings.cpp`), built from the *measured* limits of one particular Blot — not conservative starting points — so on a machine with different belts, motors or driver current they may be too high. Calibrating finds the machine's real ceiling and backs off to a safety margin.
 
 > Calibrate after building or re-tensioning a machine, *before* running real
 > art. A skipped step isn't recoverable mid-drawing — the rest of the plot is
@@ -12,7 +12,7 @@ The limits in `$110`/`$112`/`$120`/`$122` decide how fast the machine can plot b
 
 ## The settings
 
-Settings keep GRBL's `$` numbering as their ids (`settings_set(id, value)` in `src/settings.h`). They persist to flash and are validated: speeds and accelerations must be `> 0`, only `$130`/`$131` may be negative.
+This spec keeps GRBL's `$` numbering as names for the limits. In the firmware today they are the fields of the two quality presets in `src/settings.cpp` (draft and poster), the only definition of them; nothing persists but the choice of preset. The calibrator will need to make the measured ones (`$112`, `$122`, and the draft `$110`/`$120`) persistent and validated (finite, `> 0`).
 
 | Id     | Space     | Meaning                                         | Calibrated by |
 | ------ | --------- | ----------------------------------------------- | ------------- |
@@ -22,9 +22,8 @@ Settings keep GRBL's `$` numbering as their ids (`settings_set(id, value)` in `s
 | `$120` | Cartesian | Max tip acceleration (mm/s²)                    | Test C        |
 | `$122` | Motor     | Max individual-motor acceleration (mm/s²)       | Test D        |
 | `$140` | Cartesian | Junction deviation (mm) — corner rounding       | quality preset |
-| `$130`/`$131` | Machine | Work envelope X/Y (mm), soft limits      | by hand       |
-| `$20`  | —         | Soft limits on (1) / off (0)                    | by hand       |
-| `$150`/`$151` | Servo | Pen up / down pulse width (µs)            | by hand       |
+| `MAX_X_MM`/`MAX_Y_MM` | Machine | Work envelope X/Y (mm), soft limits (always on); `config.h` | by hand |
+| `PEN_UP_US`/`PEN_DOWN_US` | Servo | Pen up / down pulse width (µs); `config.h` | by hand |
 
 ## Why four numbers, not two
 
@@ -75,7 +74,7 @@ Each pattern runs as a job wrapped in: `G21`, `G90`, `G92 X0 Y0`, pen down, the 
 
 ### The search, per test
 
-- Start at the stored value (never below the compiled default: 16606 for accelerations, 16401 for speeds).
+- Start at the current value (never below the motor caps in `config.h`: 13121 for speeds, 19927 for accelerations; draft runs at exactly those).
 - After each run ask: **pen returned cleanly, no stalls?** — yes / no / retry the same value / quit this test.
 - Yes: multiply by the growth factor and run again. No: stop.
 - Save `backoff ×` the last passing value. No passing value: leave the setting as it was.
@@ -93,10 +92,10 @@ What counts as "no": the pen visibly off its dot (step loss); grinding or clacki
 
 None of this exists yet; the board currently only accepts whole jobs. The calibrator needs, roughly:
 
-- **Read and write settings** — an endpoint over `settings_set()` + `settings_save()`, returning the current values (the quality presets already go through the same functions).
+- **Read and write the limits** — persisted measured values the presets build on, and an endpoint to read and write them (today the presets are constants in `settings.cpp`).
 - **Run a pattern** — upload it as a job and start it, then learn when it has finished (the existing job state over SSE does this).
 
-Quality presets (`job.cpp`) are derived from the measured values: they keep the motor caps `$112`/`$122` and only move the Cartesian caps and `$140`.
+Quality presets (`settings.cpp`) are derived from the measured values: they keep the motor caps `$112`/`$122` and only move the Cartesian caps and `$140`.
 
 ## Numbers to sanity-check against
 
@@ -106,5 +105,7 @@ Quality presets (`job.cpp`) are derived from the measured values: they keep the 
 | `$112`  | 3000         | 12000      | 13121                    |
 | `$120`  | 500          | 2000       | 29890                    |
 | `$122`  | 500          | 2500       | 19927                    |
+
+Note the contradiction: on a pure X move both motors turn at the tip speed (load 1), so a `$110` that passed at 19682 means each motor ran at 19682 mm/min, above the `$112` = 13121 measured on the diagonal, and likewise for acceleration. The firmware takes the motor caps as binding, so `$110`/`$120` above them never apply; the calibrator should re-check these two tests before trusting either number.
 
 A well-tensioned Blot with a light carriage has far more headroom than a generic gantry; don't copy the right-hand column onto another machine without measuring. Note that with `$112` = 13121 a 45° diagonal tops out at 13121/√2 ≈ 9280 mm/min however high `$110` goes.

@@ -5,15 +5,10 @@
 #include "config.h"
 #include "wake.h"
 
-#include "driver/timer.h"
-#include "esp_attr.h"
-#include "soc/gpio_struct.h"
+#include "hwtimer.h"
 
-// Timer group 1 / timer 0. The stepper owns group 0 / timer 0, so these share
-// no registers and the servo can never disturb step timing.
+// Timer group 1 (hwtimer.h); the stepper owns group 0.
 #define SERVO_TG   TIMER_GROUP_1
-#define SERVO_IDX  TIMER_0
-#define SERVO_DIV  (TIMER_BASE_CLK / 1000000) // 1 tick = 1µs
 
 #define SERVO_FRAME_US 20000  // 50Hz refresh, standard for hobby servos
 
@@ -25,7 +20,7 @@
 // of the new width have gone out (their first rising edge + 60ms, rounded up
 // to whole frames). A pulse already in flight when the target changes still
 // has the old width and is counted on top.
-#define SETTLE_FRAMES (DEFAULT_PEN_MOVE_MS * 1000 / SERVO_FRAME_US + 1)
+#define SETTLE_FRAMES (PEN_MOVE_MS * 1000 / SERVO_FRAME_US + 1)
 #define HOLD_FRAMES   (SERVO_HOLD_MS * 1000 / SERVO_FRAME_US)
 
 static uint8_t  s_pin = 0;
@@ -36,9 +31,7 @@ static volatile uint8_t  s_settle_frames = 0;  // until arrival; 0 = arrived
 static volatile uint8_t  s_hold_frames = 0;    // until the train goes quiet
 
 static inline void IRAM_ATTR arm_in_isr(uint32_t delay_us) {
-    uint64_t now = timer_group_get_counter_value_in_isr(SERVO_TG, SERVO_IDX);
-    timer_group_set_alarm_value_in_isr(SERVO_TG, SERVO_IDX, now + delay_us);
-    timer_group_enable_alarm_in_isr(SERVO_TG, SERVO_IDX);
+    hwtimer_alarm_at(SERVO_TG, hwtimer_now(SERVO_TG) + delay_us);
 }
 
 // Pin writes go through isr_pin_write() from config.h. gpio_set_level() lives
@@ -62,8 +55,13 @@ static bool IRAM_ATTR servo_isr(void *) {
     s_high = false;
 
     bool woke = false;
-    if (s_settle_frames && --s_settle_frames == 0) woke = wake_loop_from_isr();
-    if (--s_hold_frames == 0) {
+    // Plain assignments: ++/-- on a volatile is deprecated in C++20.
+    if (s_settle_frames) {
+        s_settle_frames = s_settle_frames - 1;
+        if (s_settle_frames == 0) woke = wake_loop_from_isr();
+    }
+    s_hold_frames = s_hold_frames - 1;
+    if (s_hold_frames == 0) {
         s_active = false;
         return woke;
     }
@@ -74,10 +72,7 @@ static bool IRAM_ATTR servo_isr(void *) {
 // Start the pulse train from rest: first rising edge almost immediately.
 static void start_train() {
     s_high = false;
-    uint64_t now = 0;
-    timer_get_counter_value(SERVO_TG, SERVO_IDX, &now);
-    timer_set_alarm_value(SERVO_TG, SERVO_IDX, now + 100);
-    timer_set_alarm(SERVO_TG, SERVO_IDX, TIMER_ALARM_EN);
+    arm_in_isr(100);
 }
 
 void penservo_init(uint8_t pin, uint16_t initial_us) {
@@ -92,28 +87,11 @@ void penservo_init(uint8_t pin, uint16_t initial_us) {
 
     // Plain GPIO output. GPIO43/44 are valid outputs (only 22-25 are not on
     // the S3); it's specifically the LEDC PWM matrix that can't reach them.
-    gpio_config_t io = {};
-    io.pin_bit_mask = 1ULL << pin;
-    io.mode = GPIO_MODE_OUTPUT;
-    io.pull_up_en = GPIO_PULLUP_DISABLE;
-    io.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    io.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&io);
-    gpio_set_level((gpio_num_t)pin, 0);
+    // Level first, then output, as for the stepper pins: no glitch high.
+    gpio_set_level((gpio_num_t)pin, 0);  // see stepper_init()
+    pinMode(pin, OUTPUT);
 
-    timer_config_t cfg = {};
-    cfg.alarm_en    = TIMER_ALARM_DIS;
-    cfg.counter_en  = TIMER_PAUSE;
-    cfg.intr_type   = TIMER_INTR_LEVEL;
-    cfg.counter_dir = TIMER_COUNT_UP;
-    cfg.auto_reload = TIMER_AUTORELOAD_DIS;
-    cfg.divider     = SERVO_DIV;
-
-    timer_init(SERVO_TG, SERVO_IDX, &cfg);
-    timer_set_counter_value(SERVO_TG, SERVO_IDX, 0);
-    timer_isr_callback_add(SERVO_TG, SERVO_IDX, servo_isr, nullptr,
-                           ESP_INTR_FLAG_IRAM);
-    timer_start(SERVO_TG, SERVO_IDX);
+    hwtimer_init(SERVO_TG, servo_isr);
     start_train();
 }
 
@@ -125,13 +103,14 @@ bool penservo_move(uint16_t us) {
     noInterrupts();
     bool travel = us != s_pulse_us;
     s_pulse_us = us;  // picked up by the next frame
-    s_settle_frames = travel ? SETTLE_FRAMES + s_high : 0;
+    // Same width while still travelling: keep the countdown, or a pen block
+    // queued mid-travel (Stop during a lift) would start moving early.
+    if (travel) s_settle_frames = SETTLE_FRAMES + s_high;
+    bool settling = s_settle_frames != 0;
     s_hold_frames = HOLD_FRAMES;
     bool restart = !s_active;
     s_active = true;
     interrupts();
     if (restart) start_train();
-    return travel;
+    return settling;
 }
-
-bool penservo_arrived() { return s_settle_frames == 0; }

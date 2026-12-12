@@ -16,7 +16,7 @@ const char *JOB_PATH = "/job.gcode";
 // Feedrate for the return-to-origin move after a stop. Deliberately well
 // under the machine's cap: this runs pen-up on an aborted job, and a gentle
 // return is less likely to skip than a full-speed rapid.
-static const uint32_t RETURN_RATE_MM_MIN = 3000;
+static const float RETURN_RATE_MM_MIN = 3000.0f;
 
 static File     job_file;
 static size_t   job_size = 0;
@@ -26,7 +26,6 @@ static JobState state = JOB_IDLE;
 // of the pen, which is invisible on a bar. Written only on loop()'s core, so
 // the HTTP task never touches the File.
 static volatile uint8_t progress_pct = 0;
-static bool     pen_is_down = false;
 // Set when a pause has actually lifted the pen (which happens once the
 // planner drains, not when the button is pressed). Keeps resume from issuing
 // an M3 that was never matched by an M5.
@@ -35,17 +34,18 @@ static bool     pen_lifted_for_pause = false;
 // the UI can say so instead of reporting a normal finish.
 static bool     job_error = false;
 
-// Machine coordinates where the job started, so a stop can drive back.
+// Where the job started, so a stop can drive back.
 static float origin_x = 0.0f, origin_y = 0.0f;
 
-// Requests from the HTTP task (other core). Each sets its flag and wakes the
-// loop, which applies it in job_service() on the core that owns the parser.
+// Requests from the HTTP task. Each sets its flag and wakes the loop, which
+// applies it in job_service() on the task that owns the parser.
 static volatile bool req_stop = false;
 static volatile bool req_pause = false;
 static volatile bool req_resume = false;
 static volatile bool req_start = false;
-// Quality preset to apply: nullptr, or one of the preset name literals.
-static const char *volatile req_quality = nullptr;
+// Quality preset to apply: -1 none, 0 draft, 1 poster. Taken with an atomic
+// exchange so a second request landing mid-read isn't lost.
+static int8_t req_quality = -1;
 
 // Set while a stop is decelerating the machine. The planner is only flushed
 // once the motors are at rest: stepper_reset() at speed is an instant stop,
@@ -64,11 +64,11 @@ static void set_state(JobState s) {
     if (on_change) on_change();
 }
 
-static void run_line(const char *s) {
-    char buf[LINE_BUFFER_SIZE];
-    strncpy(buf, s, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-    gcode_execute_line(buf);
+// Pen commands of the job runner's own (pause, resume, end), queued behind
+// whatever motion is already planned.
+static void queue_pen(bool down) {
+    plan_pen(down ? PEN_DOWN_US : PEN_UP_US);
+    stepper_wake();
 }
 
 // Read-ahead over job_file. Stream::readBytesUntil() goes byte by byte, and
@@ -76,57 +76,54 @@ static void run_line(const char *s) {
 // one block read per 512 bytes is a fraction of that on the parser's core.
 static uint8_t  rd_buf[512];
 static uint16_t rd_pos = 0, rd_len = 0;
+static bool     rd_eof = false;  // a read returned nothing
 
 static int job_getc() {
     if (rd_pos == rd_len) {
         rd_len = (uint16_t)job_file.read(rd_buf, sizeof(rd_buf));
         rd_pos = 0;
-        if (rd_len == 0) return -1;
+        if (rd_len == 0) { rd_eof = true; return -1; }
     }
     return rd_buf[rd_pos++];
 }
 
-static bool job_eof() { return rd_pos == rd_len && !job_file.available(); }
-
 // Bytes handed to the parser so far (the file position less what's still
-// buffered), for the progress bar.
+// buffered), for the progress bar and to tell a read error from the end.
 static size_t job_consumed() { return job_file.position() - (rd_len - rd_pos); }
 
-// Read one newline-terminated line into `buf`, trimmed of surrounding
-// whitespace. Returns false at end of file.
+// Read one line into `buf`, keeping only what the parser reads: whitespace
+// and comments (`;` to the end, `( )`) are dropped and letters folded to
+// upper case as it goes. Returns false at end of file. A line ends at LF or
+// CR, so CRLF, LF and CR-only files all read the same (CRLF just adds an
+// empty line).
 //
 // Deliberately not String/readStringUntil: that heap-allocates twice per
 // line, and a job is tens of thousands of lines. Churning the heap that hard
 // while WiFi and the async web server are allocating from it is how you get
 // fragmentation failures partway through a long print.
 //
-// A line longer than `buf` has its remainder discarded — read as a line of
-// its own, the tail could be a bare "X10 Y20", a move. `*too_long` is set
-// if that remainder held anything that matters: not whitespace, and not the
-// rest of a `;` comment (converters write long ones).
-static bool read_line(char *buf, size_t cap, bool *too_long) {
+// `*bad` is set if the line can't be run as read: it holds a NUL byte, or
+// more significant characters than fit in `buf` (comments and whitespace
+// don't count, so converters' long comments are fine). Read as a line of
+// its own, the cut-off tail could be a bare "X10 Y20", a move.
+static bool read_line(char *buf, size_t cap, bool *bad) {
     int c = job_getc();
     if (c < 0) return false;
     size_t n = 0;
-    bool longer = false;
-    for (; c >= 0 && c != '\n'; c = job_getc()) {
-        if (n < cap - 1) buf[n++] = (char)c;
-        else if (c > ' ') longer = true;
+    bool paren = false, comment = false;
+    *bad = false;
+    for (; c >= 0 && c != '\n' && c != '\r'; c = job_getc()) {
+        if (c == 0) { *bad = true; continue; }
+        if (comment) continue;
+        if (paren) { if (c == ')') paren = false; continue; }
+        if (c == ';') { comment = true; continue; }
+        if (c == '(') { paren = true; continue; }
+        if (c == ' ' || c == '\t') continue;
+        if (n < cap - 1) buf[n++] = (char)toupper(c);
+        else *bad = true;
     }
-    if (longer && memchr(buf, ';', n)) longer = false;
     buf[n] = '\0';
-    *too_long = longer;
-    // Trim trailing whitespace (notably the \r of CRLF files).
-    while (n && (uint8_t)buf[n - 1] <= ' ') buf[--n] = '\0';
     return true;
-}
-
-// The M-code a line starts with, or -1. Parsed as a number so M30 isn't
-// taken for M3, nor M00 missed as M0.
-static int m_code(const char *p) {
-    if (toupper((unsigned char)p[0]) != 'M' || !isdigit((unsigned char)p[1]))
-        return -1;
-    return (int)strtol(p + 1, nullptr, 10);
 }
 
 void job_init() {
@@ -139,7 +136,7 @@ void job_init() {
 
 bool job_start() {
     if (state != JOB_IDLE || req_start) return false;
-    // A failed upload deletes the file, so absent or empty means nothing to
+    // A failed upload leaves no file, so absent or empty means nothing to
     // draw. begin_job() re-checks on loop()'s core.
     File f = LittleFS.open(JOB_PATH, "r");
     if (!f) return false;
@@ -156,73 +153,43 @@ void job_resume() { if (state == JOB_PAUSED)  { req_resume = true; wake_loop(); 
 void job_stop()   { if (state != JOB_IDLE)    { req_stop = true;   wake_loop(); } }
 
 JobState job_state()       { return state; }
+bool     job_idle()        { return state == JOB_IDLE && !req_start; }
 uint8_t  job_progress()    { return progress_pct; }
-bool     job_had_error()     { return job_error; }
-const char *job_quality()    { return quality_poster ? "poster" : "draft"; }
+bool     job_had_error()   { return job_error; }
+const char *job_quality()  { return quality_poster ? "poster" : "draft"; }
 
-// Quality presets, from calibrating this machine (docs/CALIBRATION.md):
-//   $110=19682  $111=13121  $112=13121  $120=29890  $122=19927
-//
-// $112/$122 are the *motor-space* caps — real hardware limits measured by
-// the calibrator — so neither preset raises them; exceeding them skips
-// steps. Only the Cartesian tip caps ($110/$120) and the corner tolerance
-// move.
-//
-// Note the motor cap binds first on diagonals: at load √2 the effective tip
-// speed is $112/1.414 ≈ 9280 mm/min regardless of $110, which is why draft
-// doesn't gain much from pushing $110 higher than the tuned value.
-//
-// What actually buys quality is acceleration and tolerance, not top speed:
-// lower $120 means less ringing when the carriage reverses, and a smaller
-// $140 makes the planner slow down harder at corners instead of rounding
-// them off.
-//
-// Called from the HTTP task, so it only queues the preset; apply_quality()
-// runs on loop()'s core. Refused mid-job: changing the accel limits under a
-// running plan would reshape motion already queued.
+// Called from the HTTP task, so it only queues the preset; job_service()
+// applies it on loop()'s core. Refused mid-job: changing the accel limits
+// under a running plan would reshape motion already queued.
 bool job_set_quality(const char *q) {
     if (state != JOB_IDLE) return false;
-    if (strcmp(q, "poster") == 0)     req_quality = "poster";
-    else if (strcmp(q, "draft") == 0) req_quality = "draft";
+    int8_t v;
+    if (strcmp(q, "poster") == 0)     v = 1;
+    else if (strcmp(q, "draft") == 0) v = 0;
     else return false;
+    __atomic_store_n(&req_quality, v, __ATOMIC_RELEASE);
     wake_loop();
     return true;
-}
-
-static void apply_quality(const char *q) {
-    bool poster = (strcmp(q, "poster") == 0);
-    quality_poster = poster;
-
-    // Motor caps: the machine's measured ceiling, identical for both presets.
-    settings_set(112, 13121);
-    settings_set(122, 19927);
-
-    if (poster) {
-        // ~40% speed, ~20% acceleration, tight corners.
-        settings_set(110, 8000);  settings_set(111, 8000);
-        settings_set(120, 6000);
-        settings_set(140, 0.01f);
-    } else {
-        // Full measured speed and acceleration; looser corner rounding is
-        // what makes it quick on dense stipple work.
-        settings_set(110, 19682); settings_set(111, 13121);
-        settings_set(120, 29890);
-        settings_set(140, 0.05f);
-    }
-    settings_save();  // no-op when re-sent unchanged
 }
 
 static void begin_job() {
     job_file = LittleFS.open(JOB_PATH, "r");
     if (!job_file) return;
     rd_pos = rd_len = 0;
+    rd_eof = false;
     job_size = job_file.size();
     progress_pct = 0;
 
-    stepper_get_machine_position_mm(&origin_x, &origin_y);
-    pen_is_down = false;
+    // Each job starts from power-on modal state: a G92 origin, feedrate or
+    // G0 left by the last job must not move this one.
+    gcode_reset();
+    // Where the planner will be once anything still queued (a previous
+    // stop's return move) has run: that is where this job starts.
+    plan_get_position(&origin_x, &origin_y);
     pen_lifted_for_pause = false;
     job_error = false;
+    // The quality choice is saved here, once per job, not on every toggle.
+    settings_save();
     // Energise before the first move so the carriage is held from the start;
     // the idle release may well have dropped it since the last print.
     stepper_set_drivers(true);
@@ -237,8 +204,9 @@ static void begin_stop() {
     stepper_feed_hold();
 }
 
-// Lift the pen and drive back to where the job started; the motors are
-// released once that has drained (see job_service()).
+// Lift the pen — every job ends pen-up, whatever its file did — and after a
+// stop drive back to where the job started. The motors are released once
+// that has drained (see job_service()).
 // Returning to origin flushes the planner, so the machine must be at rest.
 static void end_job(bool return_to_origin) {
     if (job_file) job_file.close();
@@ -246,21 +214,18 @@ static void end_job(bool return_to_origin) {
     if (return_to_origin) {
         stepper_reset();
         plan_reset();
-        gcode_reset();
         // Re-anchor the planner to the machine's true position: the motors
         // are physically where they stopped, not at a phantom 0,0.
         float sx, sy;
         stepper_get_machine_position_mm(&sx, &sy);
         plan_set_position(sx, sy);
-
-        run_line("M5");   // pen up
-        char buf[64];
-        snprintf(buf, sizeof(buf), "G1 X%.3f Y%.3f F%lu",
-                 origin_x, origin_y, (unsigned long)RETURN_RATE_MM_MIN);
-        run_line(buf);
+    }
+    queue_pen(false);
+    if (return_to_origin) {
+        plan_buffer_line(origin_x, origin_y, RETURN_RATE_MM_MIN, false);
+        stepper_wake();
     }
 
-    pen_is_down = false;
     pen_lifted_for_pause = false;
     set_state(JOB_IDLE);
 }
@@ -270,41 +235,31 @@ static void end_job(bool return_to_origin) {
 // speed through it; a shallow buffer makes the planner decelerate to a
 // near-stop at the newest block every time, which on dense stipple work is
 // the difference between a smooth plot and a visible stutter. Blank and
-// comment lines are skipped without spending a slot, so a heavily-commented
-// file doesn't drain the buffer either.
+// comment lines queue nothing, so a heavily-commented file doesn't drain the
+// buffer either.
 static void feed() {
     char buf[LINE_BUFFER_SIZE];
-    bool too_long = false;
+    bool bad = false;
     while (plan_buffer_available() >= MAX_BLOCKS_PER_LINE &&
-           read_line(buf, sizeof(buf), &too_long)) {
-        const char *p = buf;
-        while (*p == ' ' || *p == '\t') p++;
-        // `$` settings don't belong in a job: they would change speed and
-        // acceleration under a plan already queued, and persist past the job.
-        // Quality presets are the web UI's job.
-        if (!*p || *p == ';' || *p == '$') continue;
-
-        // Track pen state so pause/stop know whether to lift.
-        int m = m_code(p);
-        if (m == 3) pen_is_down = true;
-        else if (m == 5) pen_is_down = false;
-
-        // M0/M1 in a job is a job pause, resumed from the web UI.
-        if (m == 0 || m == 1) {
-            set_state(JOB_PAUSED);
-            return;
-        }
-
+           read_line(buf, sizeof(buf), &bad)) {
         // A failed line aborts the job rather than being skipped. Carrying on
         // would silently drop geometry and draw a mangled partial image with
         // no indication why — and the usual cause (a G92 origin set too far
         // across the bed) affects the whole remainder of the file, not one
         // line.
-        if (too_long || gcode_execute_line(buf) == STATUS_ERROR) {
+        if (bad || !gcode_execute_line(buf)) {
             job_error = true;
             begin_stop();
             return;
         }
+    }
+
+    // A read that came back empty before the end of the file is an I/O
+    // error, not the end of the job.
+    if (rd_eof && job_consumed() < job_size) {
+        job_error = true;
+        begin_stop();
+        return;
     }
 
     // Progress, once per refill rather than per line, and pushed only when
@@ -317,13 +272,15 @@ static void feed() {
 }
 
 void job_service() {
-    // Apply cross-core requests on the parser's own core.
-    if (req_quality) {
-        const char *q = req_quality;
-        req_quality = nullptr;
-        if (state == JOB_IDLE) { apply_quality(q); if (on_change) on_change(); }
+    // Apply cross-task requests on the parser's own task.
+    int8_t q = __atomic_exchange_n(&req_quality, (int8_t)-1, __ATOMIC_ACQ_REL);
+    if (q >= 0 && state == JOB_IDLE) {
+        settings_set_quality(q == 1);
+        if (on_change) on_change();
     }
-    if (req_start) { req_start = false; if (state == JOB_IDLE) begin_job(); }
+    // Cleared only after begin_job(): until then job_idle() must stay false,
+    // or an upload could start replacing the file the job is opening.
+    if (req_start) { if (state == JOB_IDLE) begin_job(); req_start = false; }
     if (req_stop) {
         req_stop = false;
         if (state != JOB_IDLE && !stopping) begin_stop();
@@ -342,7 +299,7 @@ void job_service() {
         req_resume = false;
         if (state == JOB_PAUSED && !stopping) {
             if (pen_lifted_for_pause) {
-                run_line("M3");
+                queue_pen(true);
                 pen_lifted_for_pause = false;
             }
             set_state(JOB_RUNNING);
@@ -362,10 +319,13 @@ void job_service() {
     // Everything below needs the machine at rest with nothing queued.
     if (!stepper_is_idle() || !plan_is_empty()) return;
 
-    if (state == JOB_RUNNING && job_file && job_eof()) end_job(false);
+    if (state == JOB_RUNNING && job_file && rd_eof) {
+        end_job(false);
+        return;  // the pen block wakes us again when it's done
+    }
 
-    if (state == JOB_PAUSED && pen_is_down && !pen_lifted_for_pause) {
-        run_line("M5");
+    if (state == JOB_PAUSED && gcode_pen_down() && !pen_lifted_for_pause) {
+        queue_pen(false);
         pen_lifted_for_pause = true;
         return;  // the pen block wakes us again when it's done
     }
@@ -376,6 +336,6 @@ void job_service() {
     // case (rated current, no back-EMF, no airflow) and a plotter has no
     // gravity load to hold. A paused job keeps holding: releasing mid-job
     // would lose registration and the resumed print would be offset.
-    if (state == JOB_IDLE && stepper_drivers_on()) stepper_set_drivers(false);
+    if (state == JOB_IDLE) stepper_set_drivers(false);  // a pin write; repeats are harmless
     stepper_power_save();
 }

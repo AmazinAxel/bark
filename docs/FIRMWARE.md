@@ -104,15 +104,21 @@ stutter. Two consequences that are easy to reintroduce by accident:
   `isr_delay_us_since()`, which poke the GPIO set/clear registers and the cycle
   counter directly.
 
-HTTP handlers run on core 0 but never touch the parser: `/print`, `/pause`,
-`/stop` and `/quality` set a volatile flag and wake the loop, which applies
-it on core 1. Stop decelerates (feed hold) before flushing the planner.
+HTTP handlers run on the async-TCP task (pinned to core 0) but never touch the
+parser: `/print`, `/pause`, `/resume`, `/stop` and `/quality` set a flag and
+wake the loop, which applies it on its own task. Stop decelerates (feed
+hold) before flushing the planner. Every request must name the board in
+`Host` (its mDNS name, the homelab proxy, or a bare IP) and every POST must
+carry `X-Permablot`, which keeps other web pages (CSRF, DNS rebinding) out.
+An upload streams to `/job.tmp` and is renamed to `/job.gcode` only once
+complete and verified, so the job file is always whole or absent.
 
 ## G-code
 
 Only what the web UI's generators emit: `G0` `G1` `G21` `G90` `G92` `M3`
-`M5`, plus `M0`/`M1` as a job pause. Harmless unknown codes are skipped;
-anything that would misplace geometry (arcs, inches, relative mode...) or a
+`M5` with `X Y F`. Harmless unknown codes are skipped (`M0` included);
+anything that would misplace geometry (arcs, inches, relative mode, X/Y on a
+code we don't run...) or a
 move outside the work area **stops the print**. See
 [SUPPORTED_COMMANDS.md](SUPPORTED_COMMANDS.md).
 
@@ -124,23 +130,44 @@ step ISR frees one.
 
 ## Settings
 
-Persisted to flash (EEPROM emulation over the NVS partition) by
-`settings_save()`, which skips the write when nothing changed — flash is
-~100k erase cycles and the UI re-sends the whole quality preset on every
-toggle. Today only the quality presets change settings; the planned web
-calibrator will too ([CALIBRATION.md](CALIBRATION.md)). A flash write stalls
-the loop for tens of ms, which is harmless: the step ISR runs from IRAM
-through it, and a full planner covers far longer.
+One persisted setting: the quality preset (draft or poster). Each preset
+sets the Cartesian caps — feed and rapid, acceleration, junction deviation
+— from one table in `settings.cpp`, which is also what a fresh board boots
+with; draft is simply the motor caps. The motor caps, envelope and pen
+widths are compile-time constants in `config.h`. A toggle applies at once;
+the choice is saved (EEPROM library, NVS underneath, which wear-levels)
+when the next job starts and only if it changed, so clicking back and
+forth writes nothing. A flash write stalls the loop for tens of ms, which
+is harmless: the step ISR runs from IRAM through it, and a full planner
+covers far longer.
 
 ## Planner invariants
 
+- A junction is never entered faster than the block before it cruises, or a
+  slow move followed by a fast one would jump the step rate at the corner.
 - The newest block's entry speed is capped at `sqrt(2·a·L)`: it must be able
   to stop within itself, since nothing is queued after it.
-- A block queued into an empty planner starts from rest — the machine has
-  stopped, whatever the junction with the previous move would allow.
+- The ISR never trusts a block's planned entry. It starts each block from
+  the speed it actually arrives at (the last block's final rate converted
+  at the same tip speed, capped by that block's planned exit and this one's
+  cruise), and each step runs the lowest of: the ramp up from there, the
+  cruise, the ramp down to the planned exit. So a plan that changes while a
+  block runs, or wasn't final when it was loaded, can't jump the speed.
+- A block is published to the step ISR with a complete rest-to-rest plan,
+  so the ISR never runs stale fields if it loads the block before lookahead
+  re-plans it.
+- A block that is the only one queued and not yet running starts from
+  rest — the machine has stopped, whatever the junction with the previous
+  move would allow. Its first step waits one from-rest interval
+  (`sqrt(a/2)`), never closer to the last step before a pen block.
 - The block the stepper is executing is never re-planned at its entry, and
   once it is decelerating its trapezoid is frozen; the next block's entry is
   clamped to that frozen exit instead. Either change would jump the step rate.
+- A move under half a motor step on both motors is dropped, and a block's
+  length is floored at what its rounded steps travel, so events/mm stays
+  ≤ 80·√2 and no rate derived from it can overflow.
+- Steps are scheduled from when the previous one was due, not from when
+  the ISR re-armed, so ISR latency doesn't stretch every period.
 - Lookahead only re-plans from the newest block whose entry is final
   (`buffer_planned`, GRBL's optimal-plan pointer).
 
@@ -188,7 +215,9 @@ cogging, belt ringing and corner artefacts.
    in **Cartesian tip-space** (mm, mm/s, mm/s²) — what determines how the
    drawing looks.
 2. Per block, the motor load (above) clamps the block's acceleration to
-   `min($120, $122 / load)` and its speed to `min($110, $112 / load)`.
+   `min(accel, motor accel / load)` and its speed to
+   `min(feed cap, motor rate / load)`, where load = |ux| + |uy| (1 along X
+   or Y, √2 on a diagonal).
 3. The stepper ISR generates "step events" at the rate the Cartesian profile
    asks for; Bresenham distributes each event to motor1, motor2, both, or
    neither, based on the integer step deltas.
@@ -203,9 +232,9 @@ Cartesian printer.
 ## Soft limits
 
 There are no limit switches, so nothing physically stops the carriage — a
-move past the frame is a crash at up to 16000 mm/min that the machine can
+move past the frame is a crash at full speed that the machine can
 neither detect nor recover from. Soft limits are the only guard, and they're
-on by default (`$20`).
+always on.
 
 The check lives in `plan_buffer_line()`, the one function every move goes
 through (job lines and the return to origin), so nothing can bypass it. Out
@@ -216,7 +245,7 @@ drawing and carry on, while a rejection stops the print at the first bad move
 Limits apply to **machine** coordinates, which start at (0, 0) wherever the
 pen sits at power-on. `G92` moves the *work* origin, not the machine's, so an
 origin set mid-bed genuinely reduces how far you can draw. The envelope is
-`$130` × `$131`, default 125 × 125 mm.
+`MAX_X_MM` × `MAX_Y_MM`, 125 × 125 mm.
 
 ## Power and wear behaviour
 
@@ -231,10 +260,14 @@ Deliberate, because this machine is meant to be left plugged in:
   drivers are switched off; a job switches them on before its first move. A
   paused job keeps holding, or the resumed print would be offset.
 - **The servo stops pulsing** once the pen has arrived (see above).
+- **Transmit power 11 dBm** (`WIFI_TX_POWER`), applied on every connect:
+  it only takes once the station has started, and association can reset it.
 - **WiFi modem-sleep unless a page is open.** Each open page holds the /events
   stream; the radio is fully awake while any does (requests answered at once,
   not at the next beacon) and dozes when the last closes. Printing never needs
-  it awake: the job streams from flash on the other core.
+  it awake: the job streams from flash. A page that vanishes without closing
+  its stream (a sleeping phone) is found by TCP keepalive (3 probes, 30 s
+  apart) rather than holding the radio awake indefinitely.
 - **Networking is the bare minimum** for the homelab proxy: IPv4 only, and an
   mDNS A record for `permablot.local` with no service advertisement.
 - **No logging and no USB serial driver.**
@@ -258,9 +291,12 @@ like a WiFi bug much later.
 and settings on the host against simulated timers, pins and flash, and checks
 every pin edge (pulse widths and spacing, DIR never under a high STEP, no
 steps with the drivers off or the CPU slowed, no motion while the pen
-travels, stops and starts ramped) plus each job end to end against a
+travels, stops and starts ramped, no speed jump between consecutive steps)
+plus each job end to end against a
 reference reading of its G-code. It can't see real-hardware timing inside an
-ISR, so bench-testing is still the last word.
+ISR, so bench-testing is still the last word. The end of every masked
+section is a preemption point (and under the chaos test, a random delay),
+so ISRs that came due inside it run right after, as on the chip.
 
 Partition layout is in `partitions.csv`: one 1.25 MB factory app (no OTA) and a
 ~6.7 MB LittleFS for the web assets and the current job. Changing the table
@@ -281,7 +317,7 @@ Deliberate compromises, not bugs:
   mid-hold. The planner already brings speed to zero there. It stops once
   down to the speed a start from rest begins at, rather than crawling the
   last fraction toward zero.
-- **`G92` offsets accumulate** within a job. Generators start with
+- **`G92` offsets accumulate** within a job (and reset with every new one). Generators start with
   `G92 X0 Y0` after the pen is positioned.
 - **A stop preserves motor position**: the planner is re-anchored to where
   the motors physically are, not a phantom (0, 0), before returning to the

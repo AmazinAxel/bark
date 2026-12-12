@@ -17,11 +17,12 @@ short version plus the things that bite.
 | `gcode.cpp` | tokenizer + the supported subset (G0/G1/G21/G90/G92/M3/M5) |
 | `planner.cpp` | 16-block ring, junction deviation, trapezoids |
 | `stepper.cpp` | step ISR: Bresenham + velocity, **integer only**; pen blocks; drivers; CPU clock |
-| `steptimer.cpp` | timer group 0 wrapper, IRAM |
-| `penservo.cpp` | timer group 1, manual 50Hz pulse; travel/hold counted in frames |
+| `hwtimer.cpp` | the two hardware timers (group 0 step, group 1 servo), IRAM alarm helpers |
+| `penservo.cpp` | manual 50Hz pulse on timer group 1; travel/hold counted in frames |
 | `job.cpp` | streams `/job.gcode` into the parser, web requests, idle release |
-| `webui.cpp` | WiFi, mDNS `permablot` (A record only), async HTTP, SSE, upload |
-| `settings.cpp` | one table of settings; EEPROM-emulation persistence |
+| `webui.cpp` | WiFi, mDNS `permablot` (A record only), async HTTP, SSE, upload (temp file + rename); Host/`X-Permablot` checks |
+| `settings.cpp` | the quality presets (the Cartesian caps); persists only which one |
+| `access.h` | Host / path checks for the web server (pure, tested in the sim) |
 | `kinematics.h` | CoreXY forward/inverse + `motor_load_for_unit_dir` |
 
 PDF→gcode happens in the browser via `convert.js` served from
@@ -65,10 +66,10 @@ replaced USB `tune.py`).
   an out-of-bounds move stops the print. Don't add codes without a consumer.
 - **A line queues ≤ `MAX_BLOCKS_PER_LINE`** (2 pen + 1 move), and the feeder
   only parses with that many slots free, so nothing waits for a slot.
-- **Settings persist**, written immediately by `settings_save()` and skipped
-  when the blob is unchanged — flash is ~100k erase cycles and the UI
-  re-sends the whole quality preset on every toggle. The quality name lives
-  in former padding of the blob, so old blobs still load.
+- **One persisted setting: the quality preset.** Each preset sets the
+  Cartesian caps (`settings.cpp`, also the boot default); motor caps,
+  envelope and pen widths are `config.h` constants. Saved when the next job
+  starts, and only if it changed — toggling writes nothing.
 - **Motors**: enabled directly when a job starts, released directly once
   there's no job and nothing queued; a paused job keeps holding.
 - **A stop preserves motor position** (the motors are physically wherever
@@ -94,31 +95,31 @@ replaced USB `tune.py`).
 - **No `String` in the job feed path.** Tens of thousands of lines × 2 heap
   allocs, competing with WiFi for a ~320KB heap.
 
-## Toolchain: why we're still on the legacy timer driver
+## Toolchain: Arduino core 3.3 / IDF 5.5, legacy timer driver kept
 
-`steptimer.cpp` and `penservo.cpp` use `driver/timer.h`, superseded by
-`gptimer` in IDF 5.0. **This is a considered decision, not an oversight.**
+`platform = espressif32@8.0.0` (Arduino core 3.3.12 / IDF 5.5; migrated
+Dec 2026 from 7.1.3 on core 2.0.17 — **not yet bench-tested**). 9.x drops
+`driver/timer.h`.
 
-- `platform = espressif32` pins Arduino core 2.0.17 / **IDF 4.4**, where
-  `gptimer` does not exist. There's no in-place fix.
-- Espressif's 5.x migration guide keeps the legacy driver available with **no
-  announced removal date**, and none of the 12 timer functions this project
-  calls are marked `__attribute__((deprecated))` — only `timer_spinlock_*`
-  and `timer_group_intr_*` are, and we call neither. The build is warning-free.
-- Migrating means the `pioarduino` fork (core 3.x / IDF 5.x). That fork is
-  mature and widely used, but it drags in `EEPROM`→`Preferences` and
-  ESPAsyncWebServer API drift *at the same time* as rewriting the step ISR —
-  the code with the IRAM/no-FPU constraints above.
-
-**Revisit when something pulls you**: needing a newer WiFi stack, a security
-fix, or a library that requires core 3.x. Then do it as one motivated,
-bench-tested migration. Pin an exact release tag, not `stable`.
+- `hwtimer.cpp` (both timers) still uses the legacy `driver/timer.h`. Its
+  `timer_group_*_in_isr` calls are IRAM register writes (verified in the
+  map), while this build's `gptimer_set_alarm_action()` isn't in IRAM
+  (`CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM` isn't set in the precompiled libs). The driver's deprecation
+  `#warning` is switched off with its own Kconfig symbol
+  (`CONFIG_GPTIMER_SUPPRESS_DEPRECATE_WARN`, platformio.ini), so the build
+  stays warning-free. Moving to gptimer means its ISR-safe calls or the timer
+  LL directly; it's all inside `hwtimer.cpp`.
+- After any platform change, check with `nm` that everything the ISRs reach
+  (`stepper_isr`, `servo_isr`, `timer_group_*_in_isr`, `timer_isr_default`,
+  `wake_loop_from_isr`, the planner's current/discard) links at 0x403xxxxx.
+- `patch_libs.py` patches two ESPAsyncWebServer 3.12.1 bugs at build time
+  and fails the build if the library text changes; pins are exact.
 
 ## Known-unfixed
 
 - **Feed hold decelerates across blocks but parks at pen blocks.** Job Stop
   uses it, so it decelerates before flushing the planner.
-- **Soft limits are enforced** (`$20`, default on) in `plan_buffer_line()` —
+- **Soft limits are always enforced** in `plan_buffer_line()` —
   the single choke point all motion routes through. An out-of-range move
   stops the print rather than being skipped. Limits are on **machine**
   coordinates (0,0 = pen position at power-on), so a `G92` origin set far
@@ -130,12 +131,12 @@ bench-tested migration. Pin an exact release tag, not `stable`.
 pio run              # compile (must be warning-free; -Wall on src/ only)
 pio run -t upload    # firmware
 pio run -t uploadfs  # web UI from data/ → LittleFS
-nix shell nixpkgs#gcc -c test/host/run.sh   # host simulation, all tests
+nsp gcc -c test/host/run.sh   # host simulation, all tests
 ```
 
 `src/wifi_config.h` is required and gitignored (hard `#error` if missing) —
-the real one holds credentials, never overwrite it. `pio`: `nix shell
-nixpkgs#platformio -c pio run`.
+the real one holds credentials, never overwrite it. `pio`: `nsp
+platformio -c pio run`. An empty `WIFI_SSID` is a compile error.
 
 `test/host/` is the test suite: it compiles the real firmware modules against
 stubs (`test/host/stub/`) and simulates time, both timers, pins, flash and

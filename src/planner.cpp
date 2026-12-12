@@ -1,7 +1,6 @@
 #include "planner.h"
 #include "kinematics.h"
 #include "stepper.h"
-#include "settings.h"   // work_area_max_{x,y}_mm, for soft limits
 
 // Ring buffer of planned blocks. head = next slot to write. tail = block
 // the stepper is currently executing (or about to). planned = newest block
@@ -22,16 +21,19 @@ static int32_t last_machine_steps[2] = {0, 0};
 // the next one). Zeroed when there's no previous block.
 static float prev_unit_vec[2] = {0.0f, 0.0f};
 static bool  prev_unit_valid  = false;
+// Cruise speed of that block: a junction is never entered faster than the
+// block before it runs, or a slow move followed by a fast one would leave
+// it at its cruise and start the next far above it, a step-rate jump.
+static float prev_nominal_speed = 0.0f;
 
-// Tunables. Defaults and persistence live in settings.cpp.
+// Limits, set from the quality preset by settings.cpp. The motor caps are
+// constants (config.h).
 float planner_max_feedrate_mm_min;
 float planner_max_rapid_mm_min;
 float planner_max_accel_mm_s2;
-float planner_motor_max_accel_mm_s2;
-float planner_motor_max_rate_mm_min;
 float planner_junction_deviation_mm;
 
-static inline uint8_t next_index(uint8_t i) {
+static inline uint8_t IRAM_ATTR next_index(uint8_t i) {
     return (i + 1) & (PLANNER_BUFFER_SIZE - 1);
 }
 static inline uint8_t prev_index(uint8_t i) {
@@ -103,12 +105,13 @@ void plan_set_position(float x, float y) {
 
 // ───────── helpers ─────────
 
-// Fill in step counts, direction bits, step_event_count, unit vector,
-// and Cartesian length. Step deltas are computed by the caller from the
-// absolute target (see plan_buffer_line) to avoid per-segment rounding drift.
+// Fill in step counts, direction bits, step_event_count and length, and
+// return the unit vector in `u`. Step deltas are computed by the caller from
+// the absolute target (see plan_buffer_line) to avoid per-segment rounding
+// drift, and are never both zero.
 static void populate_geometry(plan_block_t *b,
                               int32_t na, int32_t nb,
-                              float dx, float dy, float length_mm) {
+                              float dx, float dy, float length_mm, float u[2]) {
     b->steps[0] = na;
     b->steps[1] = nb;
     b->direction_bits = 0;
@@ -119,42 +122,24 @@ static void populate_geometry(plan_block_t *b,
     uint32_t enb = (uint32_t)b->steps[1];
     b->step_event_count = (ena > enb) ? ena : enb;
 
-    b->millimeters = length_mm;
+    u[0] = dx / length_mm;
+    u[1] = dy / length_mm;
 
-    if (length_mm > 0.0f) {
-        float inv_L = 1.0f / length_mm;
-        b->unit_vec[0] = dx * inv_L;
-        b->unit_vec[1] = dy * inv_L;
-        // Real moves are ≤ 80·√2 events/mm; the cap only bites on sub-step
-        // slivers and keeps rate × this inside 32 bits in the ISR.
-        float q8 = (float)b->step_event_count * 256.0f * inv_L;
-        b->events_per_mm_q8 = q8 > 65535.0f ? 65535u : (uint32_t)q8;
-    } else {
-        b->unit_vec[0] = 0.0f;
-        b->unit_vec[1] = 0.0f;
-        b->events_per_mm_q8 = 0;
-    }
+    // The length the rates are scaled by: the commanded one, but never less
+    // than the distance the rounded steps actually travel. A move that
+    // crosses a step boundary by a hair otherwise has events/mm in the
+    // millions, and every rate derived from it overflows. With this floor
+    // events/mm stays ≤ 80·√2 (|steps| ≤ N, so L_steps ≥ N/(80·√2)).
+    float L_steps = sqrtf(0.5f * ((float)na * na + (float)nb * nb)) / STEPS_PER_MM;
+    b->millimeters = fmaxf(length_mm, L_steps);
+    b->events_per_mm_q8 =
+        (uint32_t)((float)b->step_event_count * 256.0f / b->millimeters);
 }
 
-// Cartesian accel for this move, clamped so neither motor exceeds its
-// physical accel limit. See README "CoreXY-aware acceleration".
-static float clamp_accel_for_direction(const float unit_vec[2]) {
-    float load = motor_load_for_unit_dir(unit_vec[0], unit_vec[1]);
-    if (load < 1e-6f) return planner_max_accel_mm_s2;
-    float motor_cap = planner_motor_max_accel_mm_s2 / load;
-    return fminf(planner_max_accel_mm_s2, motor_cap);
-}
-
-// Same idea for top speed.
-static float clamp_speed_for_direction(float desired_mm_s,
-                                       const float unit_vec[2]) {
-    float load = motor_load_for_unit_dir(unit_vec[0], unit_vec[1]);
-    float cap_user  = planner_max_feedrate_mm_min / 60.0f;
-    float cap_motor = (load > 1e-6f)
-                          ? (planner_motor_max_rate_mm_min / 60.0f) / load
-                          : cap_user;
-    float cap = fminf(cap_user, cap_motor);
-    return fminf(desired_mm_s, cap);
+// The fastest a block can leave at, entered at v with acceleration a over L.
+// Read the other way, the fastest it can be entered and still slow to v.
+static inline float reachable(float v, float a, float L) {
+    return sqrtf(v * v + 2.0f * a * L);
 }
 
 // GRBL-style junction deviation. Returns max tip speed (mm/s) that can
@@ -182,28 +167,19 @@ static float junction_speed(const float v_in[2], const float v_out[2],
     return sqrtf(v_sq);
 }
 
-// Compute the trapezoid fields (initial/nominal/final rate, accel_st,
-// accelerate_until, decelerate_after) for a block. The in-flight block
-// can be recomputed too (e.g. to extend cruise when a new block arrives),
-// so the final field-write burst is bracketed by noInterrupts/interrupts
-// to keep the stepper from catching a half-updated state.
+// Compute the step-event rate fields (nominal and final rate, accel_st,
+// decelerate_after) for a block. The ISR takes its starting rate from the
+// block before (stepper.cpp), so the planned entry only shapes where the
+// cruise and deceleration fall. The in-flight block can be recomputed too
+// (e.g. to extend cruise when a new block arrives), so the write burst is
+// masked to keep the stepper from catching a half-updated state.
 //
 // Returns false, leaving the block untouched, if the stepper is already in
 // this block's deceleration: moving the decel point later from there would
 // jump the rate back up. Its exit speed is then fixed and the caller must not
 // plan the next block faster than it.
 static bool compute_trapezoid(plan_block_t *b) {
-    if (b->step_event_count == 0) {
-        noInterrupts();
-        b->initial_rate = 0;
-        b->nominal_rate = 0;
-        b->final_rate = 0;
-        b->accel_st = 0;
-        b->accelerate_until = 0;
-        b->decelerate_after = 0;
-        interrupts();
-        return true;
-    }
+    if (b->step_event_count == 0) return true;  // pen block: no motion
 
     float L = b->millimeters;
     float events_per_mm = (float)b->step_event_count / L;
@@ -211,10 +187,12 @@ static bool compute_trapezoid(plan_block_t *b) {
     float v_entry = b->entry_speed;
     float v_nom   = b->nominal_speed;
     // v_exit = next block's entry speed (velocity is continuous across
-    // block boundaries). 0 if this is the newest block — no next yet.
+    // block boundaries). 0 if this is the newest block — no next yet — or
+    // one not yet published (at buffer_head).
     float v_exit  = 0.0f;
-    uint8_t next_idx = next_index((uint8_t)(b - block_buffer));
-    if (next_idx != buffer_head) {
+    uint8_t idx = (uint8_t)(b - block_buffer);
+    uint8_t next_idx = next_index(idx);
+    if (idx != buffer_head && next_idx != buffer_head) {
         v_exit = block_buffer[next_idx].entry_speed;
     }
 
@@ -224,9 +202,9 @@ static bool compute_trapezoid(plan_block_t *b) {
     float d_decel = (v_nom * v_nom - v_exit  * v_exit ) * inv_2a;
     if (d_accel < 0.0f) d_accel = 0.0f;
     if (d_decel < 0.0f) d_decel = 0.0f;
-    float d_cruise = L - d_accel - d_decel;
 
-    if (d_cruise < 0.0f) {
+    if (L - d_accel - d_decel < 0.0f) {
+        // No room to cruise: a triangle peaking where the two ramps meet.
         float v_peak_sq =
             (2.0f * a * L + v_entry * v_entry + v_exit * v_exit) * 0.5f;
         if (v_peak_sq < v_entry * v_entry) v_peak_sq = v_entry * v_entry;
@@ -234,12 +212,14 @@ static bool compute_trapezoid(plan_block_t *b) {
         d_accel = (v_peak_sq - v_entry * v_entry) * inv_2a;
         if (d_accel < 0.0f) d_accel = 0.0f;
         if (d_accel > L)    d_accel = L;
-        d_cruise = 0.0f;
         v_nom = sqrtf(v_peak_sq);
+        d_decel = (v_peak_sq - v_exit * v_exit) * inv_2a;
     }
 
-    uint32_t new_initial_rate = (uint32_t)(v_entry * events_per_mm);
+    // At least 1: a feed under one event/s (F0.5) would truncate to 0, and
+    // the ISR treats 0 as "starting from rest", which runs far faster.
     uint32_t new_nominal_rate = (uint32_t)(v_nom   * events_per_mm);
+    if (new_nominal_rate == 0) new_nominal_rate = 1;
     uint32_t new_final_rate   = (uint32_t)(v_exit  * events_per_mm);
     uint32_t new_accel_st     = (uint32_t)(a * events_per_mm);
 
@@ -249,22 +229,19 @@ static bool compute_trapezoid(plan_block_t *b) {
     if (accel_events + decel_events > b->step_event_count) {
         decel_events = b->step_event_count - accel_events;
     }
-    uint32_t new_accelerate_until = accel_events;
     uint32_t new_decelerate_after = b->step_event_count - decel_events;
 
     // Atomic swap — a running stepper ISR must never see a half-updated
-    // mix of old rate fields and new phase breakpoints.
+    // mix of old and new fields.
     noInterrupts();
     uint32_t done;
     if (stepper_is_executing(b, &done) && done >= b->decelerate_after) {
         interrupts();
         return false;
     }
-    b->initial_rate       = new_initial_rate;
     b->nominal_rate       = new_nominal_rate;
     b->final_rate         = new_final_rate;
     b->accel_st           = new_accel_st;
-    b->accelerate_until   = new_accelerate_until;
     b->decelerate_after   = new_decelerate_after;
     interrupts();
     return true;
@@ -276,7 +253,7 @@ static bool compute_trapezoid(plan_block_t *b) {
 // entered at, and the stepper drops that difference in a single step.
 static float newest_entry_speed(const plan_block_t *b) {
     float v = fminf(b->max_entry_speed, b->nominal_speed);
-    return fminf(v, sqrtf(2.0f * b->acceleration * b->millimeters));
+    return fminf(v, reachable(0.0f, b->acceleration, b->millimeters));
 }
 
 // Backward pass: from newest block toward planned pointer, clamp each
@@ -286,10 +263,9 @@ static void planner_recalculate() {
     if (buffer_head == buffer_tail) return;
 
     // The block the stepper is mid-way through must not have its entry
-    // re-planned: its ramp is already partly executed, so changing
-    // initial_rate now would step the velocity discontinuously — audible as a
-    // click and visible as a mark on the paper. GRBL has the same rule. Its
-    // exit can still change until it starts decelerating (compute_trapezoid).
+    // re-planned: its ramp is already partly executed. GRBL has the same
+    // rule. Its exit can still change until it starts decelerating
+    // (compute_trapezoid).
     uint8_t last = prev_index(buffer_head);   // newest block
     if (last == buffer_tail) {
         plan_block_t *b = &block_buffer[last];
@@ -297,7 +273,10 @@ static void planner_recalculate() {
         bool executing = stepper_is_executing(b, nullptr);
         interrupts();
         if (executing) return;
-        b->entry_speed = newest_entry_speed(b);
+        // The only block queued and not running: the stepper is idle, so
+        // the machine is at rest whatever junction speed was planned when it
+        // was queued behind a block that has finished since.
+        b->entry_speed = 0.0f;
         compute_trapezoid(b);
         buffer_planned = last;
         return;
@@ -307,10 +286,14 @@ static void planner_recalculate() {
     uint8_t idx = last;
     block_buffer[last].entry_speed = newest_entry_speed(&block_buffer[last]);
 
-    while (idx != buffer_planned) {
+    // One read: the ISR can advance buffer_planned (plan_discard_current_
+    // block) mid-loop, and checking two different values could walk past
+    // the tail into consumed slots.
+    const uint8_t planned = buffer_planned;
+    while (idx != planned) {
         uint8_t pidx = prev_index(idx);
         // The plan pointer's own entry is final (see the forward pass).
-        if (pidx == buffer_planned) break;
+        if (pidx == planned) break;
         plan_block_t *cur  = &block_buffer[idx];
         plan_block_t *prev = &block_buffer[pidx];
 
@@ -320,11 +303,11 @@ static void planner_recalculate() {
         interrupts();
         if (executing) break;
 
-        // Max entry into prev such that it can decelerate to cur->entry over prev->length.
-        float v_reach_sq = cur->entry_speed * cur->entry_speed
-                           + 2.0f * prev->acceleration * prev->millimeters;
-        float v_max = sqrtf(v_reach_sq);
-        float new_entry = fminf(prev->max_entry_speed, v_max);
+        // Max entry into prev such that it can decelerate to cur's entry
+        // over its length.
+        float new_entry = fminf(prev->max_entry_speed,
+                                reachable(cur->entry_speed, prev->acceleration,
+                                          prev->millimeters));
         new_entry = fminf(new_entry, prev->nominal_speed);
 
         if (fabsf(new_entry - prev->entry_speed) > 1e-4f) {
@@ -357,9 +340,8 @@ static void planner_recalculate() {
         plan_block_t *nxt = (nidx != buffer_head) ? &block_buffer[nidx] : nullptr;
 
         if (nxt) {
-            float v_reach_sq = cur->entry_speed * cur->entry_speed
-                               + 2.0f * cur->acceleration * cur->millimeters;
-            float v_max = sqrtf(v_reach_sq);
+            float v_max = reachable(cur->entry_speed, cur->acceleration,
+                                    cur->millimeters);
             if (nxt->entry_speed > v_max) {
                 nxt->entry_speed = v_max;
                 new_planned = nidx;
@@ -389,8 +371,9 @@ static void planner_recalculate() {
 
 // ───────── soft limits ─────────
 
-bool planner_soft_limits_enabled;  // default (on) in settings.cpp
-
+// Always on: there are no limit switches, so an out-of-range move is a
+// mechanical crash with nothing to stop it.
+//
 // Targets are machine coordinates (G92 offsets are already applied by the
 // caller), which is the frame the envelope is measured in.
 //
@@ -400,14 +383,24 @@ bool planner_soft_limits_enabled;  // default (on) in settings.cpp
 // microstep is 1/80 mm, so half a microstep is comfortably below anything
 // mechanically meaningful while still catching real overruns.
 static bool target_in_bounds(float x, float y) {
-    if (!planner_soft_limits_enabled) return true;
     const float tol = 0.5f / STEPS_PER_MM;
+    // NaN fails every comparison, so it is out of bounds too.
     return x >= -tol && y >= -tol &&
-           x <= work_area_max_x_mm + tol &&
-           y <= work_area_max_y_mm + tol;
+           x <= MAX_X_MM + tol &&
+           y <= MAX_Y_MM + tol;
 }
 
 // ───────── public queueing ─────────
+
+// Make the block at buffer_head visible to the step ISR, then re-plan. The
+// block must be complete first: the barrier keeps the compiler from sinking
+// its (non-volatile) field stores past the volatile head store. The ISR runs
+// on this core, so that is all the ordering needed.
+static void publish() {
+    __asm__ __volatile__("" ::: "memory");
+    buffer_head = next_index(buffer_head);
+    planner_recalculate();
+}
 
 bool plan_buffer_line(float x_target, float y_target,
                       float feedrate_mm_min, bool rapid) {
@@ -422,21 +415,9 @@ bool plan_buffer_line(float x_target, float y_target,
     // Rejecting rather than clamping is deliberate: clamping would silently
     // deform the drawing and keep going, while a refusal stops at the first
     // bad move with an error the caller reports. There are no limit switches,
-    // so driving into the frame is a mechanical crash at up to 16000 mm/min —
+    // so driving into the frame is a mechanical crash at full speed —
     // the machine cannot detect or recover from it on its own.
     if (!target_in_bounds(x_target, y_target)) return false;
-
-    float dx = x_target - last_pos[0];
-    float dy = y_target - last_pos[1];
-    float L = sqrtf(dx * dx + dy * dy);
-
-    // Degenerate zero-length move — silently drop. Leave last_machine_steps
-    // alone so the next block still rounds relative to the absolute target.
-    if (L < 1e-6f) {
-        last_pos[0] = x_target;
-        last_pos[1] = y_target;
-        return true;
-    }
 
     // Motor step targets are rounded from the absolute commanded position,
     // not the per-segment delta. Over a long arc chain this bounds cumulative
@@ -447,71 +428,79 @@ bool plan_buffer_line(float x_target, float y_target,
     int32_t tgt_b = (int32_t)lroundf(b_mm * STEPS_PER_MM);
     int32_t na = tgt_a - last_machine_steps[0];
     int32_t nb = tgt_b - last_machine_steps[1];
+    // Shorter than half a step on both motors (a zero-length move included):
+    // nothing to step, and a block with zero events would stall the ISR.
+    // last_machine_steps stays put, so the next block still rounds relative
+    // to the absolute target.
+    if (na == 0 && nb == 0) {
+        last_pos[0] = x_target;
+        last_pos[1] = y_target;
+        return true;
+    }
+
+    // Some step moves, so the target differs from last_pos and L > 0.
+    float dx = x_target - last_pos[0];
+    float dy = y_target - last_pos[1];
+    float L = sqrtf(dx * dx + dy * dy);
 
     plan_block_t *b = &block_buffer[buffer_head];
-    populate_geometry(b, na, nb, dx, dy, L);
+    float u[2];
+    populate_geometry(b, na, nb, dx, dy, L, u);
 
+    // Speed and acceleration, clamped so neither motor exceeds its own
+    // limit in this direction: the faster motor turns `load` times the tip
+    // speed (≥ 1, √2 on the diagonals). Feedrates are > 0: the parser
+    // rejects F0 and the job's own are constants.
+    float load = motor_load_for_unit_dir(u[0], u[1]);
     float desired_mm_min = rapid ? planner_max_rapid_mm_min : feedrate_mm_min;
-    if (desired_mm_min <= 0.0f) desired_mm_min = planner_max_feedrate_mm_min;
-    float desired_mm_s = desired_mm_min / 60.0f;
-
-    b->nominal_speed = clamp_speed_for_direction(desired_mm_s, b->unit_vec);
-    b->acceleration  = clamp_accel_for_direction(b->unit_vec);
+    float cap_mm_min = fminf(planner_max_feedrate_mm_min, MOTOR_MAX_RATE_MM_MIN / load);
+    b->nominal_speed = fminf(desired_mm_min, cap_mm_min) / 60.0f;
+    b->acceleration  = fminf(planner_max_accel_mm_s2, MOTOR_MAX_ACCEL_MM_S2 / load);
 
     // Junction deviation with previous block. An empty buffer means the
     // stepper has run dry and the machine is at rest, so start from zero.
     if (prev_unit_valid && buffer_head != buffer_tail) {
-        b->max_entry_speed = junction_speed(prev_unit_vec, b->unit_vec,
-                                            b->acceleration);
+        b->max_entry_speed = junction_speed(prev_unit_vec, u, b->acceleration);
     } else {
         b->max_entry_speed = 0.0f;
     }
-    if (b->max_entry_speed > b->nominal_speed)
-        b->max_entry_speed = b->nominal_speed;
+    b->max_entry_speed = fminf(b->max_entry_speed,
+                               fminf(b->nominal_speed, prev_nominal_speed));
 
-    b->entry_speed = 0.0f;         // will be set by recalculate()
-    b->sync_cmd = SYNC_NONE;
-    b->sync_arg = 0;
+    b->pen_us = 0;
+    // The step ISR may load the block the moment it's published, before
+    // recalculate() has run, so it goes out with a valid plan of its own:
+    // rest to rest. recalculate() then raises its speeds if it can.
+    b->entry_speed = 0.0f;
+    compute_trapezoid(b);
 
     // Commit
-    prev_unit_vec[0] = b->unit_vec[0];
-    prev_unit_vec[1] = b->unit_vec[1];
+    prev_unit_vec[0] = u[0];
+    prev_unit_vec[1] = u[1];
     prev_unit_valid  = true;
+    prev_nominal_speed = b->nominal_speed;
     last_pos[0] = x_target;
     last_pos[1] = y_target;
     last_machine_steps[0] = tgt_a;
     last_machine_steps[1] = tgt_b;
 
-    buffer_head = next_index(buffer_head);
-    planner_recalculate();
+    publish();
     return true;
 }
 
-bool plan_sync_command(uint8_t cmd, int32_t arg) {
+bool plan_pen(uint16_t pulse_us) {
     if (next_index(buffer_head) == buffer_tail) return false;
 
+    // Zero-distance block: no steps, no speeds. The stepper parks on it and
+    // the loop moves the pen, then advances.
     plan_block_t *b = &block_buffer[buffer_head];
-    // Zero-distance block. Stepper treats this as "immediately fire the sync
-    // command, then advance."
-    b->steps[0] = b->steps[1] = 0;
-    b->direction_bits = 0;
-    b->step_event_count = 0;
-    b->millimeters = 0.0f;
-    b->unit_vec[0] = b->unit_vec[1] = 0.0f;
-    b->nominal_speed = b->entry_speed = b->max_entry_speed = 0.0f;
-    b->acceleration = planner_max_accel_mm_s2;
-    b->initial_rate = b->nominal_rate = b->final_rate = 0;
-    b->accel_st = 0;
-    b->accelerate_until = b->decelerate_after = 0;
-    b->events_per_mm_q8 = 0;
-    b->sync_cmd = cmd;
-    b->sync_arg = arg;
+    *b = plan_block_t{};
+    b->pen_us = pulse_us;
 
-    // Sync blocks break the junction chain — there's no continuous motion
+    // Pen blocks break the junction chain — there's no continuous motion
     // across them, so the next move starts from zero.
     prev_unit_valid = false;
 
-    buffer_head = next_index(buffer_head);
-    planner_recalculate();
+    publish();
     return true;
 }

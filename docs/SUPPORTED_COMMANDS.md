@@ -9,7 +9,7 @@ Every line of a job is one of three things:
 | Outcome     | When                                                                 |
 | ----------- | -------------------------------------------------------------------- |
 | **run**     | supported (below)                                                    |
-| **skipped** | unsupported but harmless: no geometry (`G17`, `G64`, `M18`, `M30`...) |
+| **skipped** | unsupported but harmless: no geometry (`G17`, `G64`, `M0`, `M18`, `M30`, `N`/`P`/`S` words...) |
 | **error**   | malformed, out of the work area, or would draw in the wrong place if ignored — **the print stops** and returns to where it started, pen up |
 
 Stopping beats carrying on: a skipped arc or an ignored unit change would leave the rest of the drawing silently mangled.
@@ -18,28 +18,30 @@ Stopping beats carrying on: a skipped arc or an ignored unit change would leave 
 
 | Code  | Words   | Meaning                                                        |
 | ----- | ------- | -------------------------------------------------------------- |
-| `G0`  | `X Y`   | Move at the rapid cap `$111` (pen-up travel)                   |
-| `G1`  | `X Y F` | Move at feedrate `F` (mm/min, modal)                           |
+| `G0`  | `X Y`   | Move at the preset's rapid cap (pen-up travel)                 |
+| `G1`  | `X Y F` | Move at feedrate `F` (mm/min, > 0, modal; 8000 until set)      |
 | `G21` |         | Millimetres — the only unit, so a no-op                        |
 | `G90` |         | Absolute coordinates — the only mode, so a no-op               |
 | `G92` | `X Y`   | The current position becomes the given work coordinates        |
-| `M3`  |         | Pen down (`$151` pulse width)                                  |
-| `M5`  |         | Pen up (`$150` pulse width)                                    |
-| `M0`/`M1` |     | Pause the job; resume from the web UI                          |
+| `M3`  |         | Pen down (`PEN_DOWN_US` pulse width, config.h)                 |
+| `M5`  |         | Pen up (`PEN_UP_US` pulse width, config.h)                     |
 | `;` `( )` |     | Comments                                                       |
 
-- A missing `X` or `Y` keeps that axis where it is; zero-length moves are dropped.
+- A missing `X` or `Y` keeps that axis where it is; moves shorter than half a motor step are dropped.
 - Pen commands are queued with the motion, so they happen at the right point in the path, after the moves before them have finished. The machine waits ~60 ms for the pen to arrive, and stops pulsing the servo 400 ms later so it doesn't buzz.
-- At most two M-codes per line.
-- A line is at most 95 characters; anything past that is an error unless it's whitespace or the rest of a `;` comment.
-- Numbers are plain decimals: optional sign and fraction, no exponent or hex.
-- `$` lines in a job are skipped: settings belong to the web UI.
+- At most two M-codes per line, anywhere in it (`N10 M3`, `G1 X5 M5`). A line's pen command runs before its move: `G1 X5 M5` lifts the pen, then moves.
+- Lines end at LF or CR, so LF, CRLF and CR-only files all work.
+- A line holds at most 95 characters of code; whitespace and `;`/`( )` comments don't count. More is an error.
+- Numbers are plain decimals: optional sign and fraction. No exponent or hex: `X1e2` leaves an `E` word, `X0x10` a second `X`, both errors.
+- `$` lines are errors: settings belong to the web UI, and a job that carries them wasn't made for this machine.
+- Every job starts from the same state: no `G92` offset, `G1`, `F8000`, pen up. Nothing carries over from the last job, and every job ends with the pen up, whatever its file did.
 
 ## Errors (the print stops)
 
-- A move outside the work envelope (`$130`/`$131`, while soft limits `$20` are on). Limits are in **machine** coordinates — measured from where the pen sat at power-on — so a `G92` origin far across the bed shrinks the drawable area.
+- A move outside the work envelope (`MAX_X_MM` × `MAX_Y_MM`, 125 × 125 mm, always enforced). Limits are in **machine** coordinates — measured from where the pen sat at power-on — so a `G92` origin far across the bed shrinks the drawable area.
 - `G2`/`G3` (arcs), `G20` (inches), `G91` (relative), `G28`/`G30` (go home), `G53` (machine coordinates), and any decimal code (`G92.1`, `G61.1`...).
-- A malformed word, a negative `F`, two motion codes on one line, more than four G-codes or two M-codes on one line.
+- `X`/`Y` on a line whose G-code isn't one we run (`G4 X1.5` dwell, `G52`/`G55` offsets...): treated as a move it would land in the wrong place.
+- A malformed word, an `F` that isn't > 0, a repeated `X`/`Y`/`F`, any other letter (`Z`, `E`, `I`, `J`...), a NUL byte, two motion codes on one line, more than four G-codes or two M-codes on one line.
 
 ## Motors and power
 
@@ -47,4 +49,4 @@ There are no motor commands. Jobs energise the motors when they start; once the 
 
 ## Settings
 
-Settings are set by the web UI (the quality presets today; the calibrator later — see [CALIBRATION.md](CALIBRATION.md) for the full list and what each one means). They persist to flash, and an unchanged value is never rewritten.
+The one setting is the quality preset (draft or poster), chosen in the web UI. It applies at once and is saved to flash when the next job starts, and only if it changed, so toggling costs nothing. Each preset sets the Cartesian speed and acceleration caps (`settings.cpp`); the motor caps, work envelope and pen widths are compile-time constants (`config.h`). See [CALIBRATION.md](CALIBRATION.md) for what the limits mean and where the values came from.

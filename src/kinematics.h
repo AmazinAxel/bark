@@ -34,10 +34,9 @@ inline void motor_to_cartesian(float a, float b, float *x, float *y) {
     *y = -0.5f * (a + b);
 }
 
-// Direction-dependent motor load. Absolute values make this invariant under
-// Y-inversion — it's the same magnitude either way.
+// Direction-dependent motor load: the faster motor's speed per unit of tip
+// speed, max(|ux - uy|, |ux + uy|), which is |ux| + |uy|. 1 along X or Y,
+// √2 on the diagonals, never below 1.
 inline float motor_load_for_unit_dir(float ux, float uy) {
-    float a = fabsf(ux - uy);
-    float b = fabsf(uy + ux);
-    return (a > b) ? a : b;
+    return fabsf(ux) + fabsf(uy);
 }

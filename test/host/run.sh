@@ -9,6 +9,6 @@ g++ -std=c++17 -O1 -g -Wall -Wno-unused-function \
     -I "$here/stub" -I "$src" \
     "$here/sim.cpp" \
     "$src/stepper.cpp" "$src/planner.cpp" "$src/gcode.cpp" "$src/job.cpp" \
-    "$src/settings.cpp" "$src/penservo.cpp" "$src/steptimer.cpp" \
+    "$src/settings.cpp" "$src/penservo.cpp" "$src/hwtimer.cpp" \
     -o "$out"
 exec "$out" "$@"

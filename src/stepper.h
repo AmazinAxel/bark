@@ -30,7 +30,6 @@ void stepper_service();
 // A4988 enable, written directly: only ever changed while no motion is
 // queued (job start, idle release), so it can't race the planner.
 void stepper_set_drivers(bool on);
-bool stepper_drivers_on();
 
 // Machine position (motor steps). Updated by the ISR as it emits pulses.
 // Read from main loop only — treat as best-effort snapshot.
